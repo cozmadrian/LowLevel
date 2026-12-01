@@ -5,359 +5,241 @@ equations for later use in the cpp project.
 """
 import numpy as np
 import matplotlib.pyplot as plt
+from typing import NamedTuple
+from numba import njit, prange
 
 # we will take the convention that G = c = 1
 
-M = 1.0 #mass of the black hole
-a = 0.5 #rotation rate of the black hole <= M (unitless)
-r_plus = M + np.sqrt(M*M - a*a) # event horizon radii
+class Camera(NamedTuple):
+    r0: float
+    theta0: float
+    sin_t0: float
+    cos_t0: float
+    sin2_t0: float
+    cos2_t0: float
+    Sigma0: float
+    Delta0: float
+    A0: float
 
+@njit(fastmath=True)
 def Delta(r, a, M):
-	return r*r - 2*M*r + a*a 
+    return r*r - 2*M*r + a*a 
 
+@njit(fastmath=True)
 def Sigma(r, a, theta):
-	return r*r + a*a *np.cos(theta)**2
- 
-def init_photons_grid(
-    width, height, fov_deg, r_c, theta_c, phi_c, a, M, in_orbit=False
-):
-  """Initialise une grille complète de photons (height x width) simultanément."""
-  aspect_ratio = width / height
-  tan_half_fov = np.tan(np.deg2rad(fov_deg) * 0.5)
+    return r*r + a*a * np.cos(theta)**2
 
-  # Grille de coordonnées normalisées des pixels [-1, 1]
-  x = np.linspace(0.5, width - 0.5, width)
-  y = np.linspace(0.5, height - 0.5, height)
-  X, Y = np.meshgrid(x, y)
+@njit(fastmath=True)
+def F(Y, a, M, Q, E, Lz):
+    t, r, theta, phi, vr, vtheta = Y
+    
+    # precomputations 
+    sin_t = np.sin(theta)
+    cos_t = np.cos(theta)
+    sin2  = sin_t * sin_t
+    delta = Delta(r, a, M)
+    P     = E * (r*r + a*a) - a*Lz
+    K     = Q + (Lz - a * E)*(Lz - a * E)
+    
+    # derivatives 
+    dt_dtau     = ((r*r + a*a) * P)/delta - a * (a*E*sin2 - Lz)
+    dr_dtau     = vr
+    dtheta_dtau = vtheta
+    dvr_dtau    = 2 * E * r * P - (r - M) * K
+    
+    if abs(sin_t) > 1e-6:
+        dphi_dtau    = (a * P) / delta - (a * E - Lz / sin2)
+        dvtheta_dtau = cos_t * sin_t * ((Lz * Lz) / (sin2 * sin2) - a*a*E*E)
+    else:
+        dphi_dtau    = (a * P) / delta - a * E
+        dvtheta_dtau = -cos_t * sin_t * a*a*E*E
+        
+    return (dt_dtau, dr_dtau, dtheta_dtau, dphi_dtau, dvr_dtau, dvtheta_dtau)
 
-  u = (2.0 * X / width - 1.0) * aspect_ratio * tan_half_fov
-  v = (1.0 - 2.0 * Y / height) * tan_half_fov
+@njit(fastmath=True)
+def step_rk4(Y, h, a, M, Q, E, Lz):
+    t, r, theta, phi, vr, vtheta = Y
+    h2 = 0.5 * h
+    h6 = h / 6.0
+    
+    k1 = F((t, r, theta, phi, vr, vtheta), a, M, Q, E, Lz)
+    k2 = F((t + h2*k1[0], r + h2*k1[1], theta + h2*k1[2], phi + h2*k1[3], vr + h2*k1[4], vtheta + h2*k1[5]), a, M, Q, E, Lz)
+    k3 = F((t + h2*k2[0], r + h2*k2[1], theta + h2*k2[2], phi + h2*k2[3], vr + h2*k2[4], vtheta + h2*k2[5]), a, M, Q, E, Lz)
+    k4 = F((t + h*k3[0],  r + h*k3[1],  theta + h*k3[2],  phi + h*k3[3],  vr + h*k3[4],  vtheta + h*k3[5]),  a, M, Q, E, Lz)
+    
+    return (
+        t      + h6 * (k1[0] + 2.0*k2[0] + 2.0*k3[0] + k4[0]),
+        r      + h6 * (k1[1] + 2.0*k2[1] + 2.0*k3[1] + k4[1]),
+        theta  + h6 * (k1[2] + 2.0*k2[2] + 2.0*k3[2] + k4[2]),
+        phi    + h6 * (k1[3] + 2.0*k2[3] + 2.0*k3[3] + k4[3]),
+        vr     + h6 * (k1[4] + 2.0*k2[4] + 2.0*k3[4] + k4[4]),
+        vtheta + h6 * (k1[5] + 2.0*k2[5] + 2.0*k3[5] + k4[5])
+    )
 
-  # Direction locale dans le repère de la caméra (regarde vers -r)
-  norm = np.sqrt(u * u + v * v + 1.0)
-  N_x = u / norm  # Droite (+phi)
-  N_y = v / norm  # Haut (-theta)
-  N_z = -1.0 / norm  # Avant (-r)
+@njit(fastmath=True)
+def init_cam(r0, theta0, a, M):
+    sin_t0 = np.sin(theta0)
+    cos_t0 = np.cos(theta0)
+    sin2_t0 = sin_t0 * sin_t0
+    cos2_t0 = cos_t0 * cos_t0
+    
+    Sigma0 = Sigma(r0, a, theta0)
+    Delta0 = Delta(r0, a, M)
+    A0 = (r0 * r0 + a*a)*(r0*r0 + a*a) - a*a * Delta0 * sin2_t0
+    
+    return Camera(
+        r0=r0, theta0=theta0, 
+        sin_t0=sin_t0, cos_t0=cos_t0, 
+        sin2_t0=sin2_t0, cos2_t0=cos2_t0, 
+        Sigma0=Sigma0, Delta0=Delta0, A0=A0
+    )
 
-  # Paramètres géométriques ZAMO / FIDO
-  sin_th = np.sin(theta_c)
-  sin2 = sin_th * sin_th
-  sig = Sigma(r_c, a, theta_c)
-  delt = Delta(r_c, a, M)
+@njit(fastmath=True)
+def init_ray(x, y, d, cam, M, a):
+    # Zamo for now
+    norm = np.sqrt(x*x + y*y + d*d)
+    nr = -d/norm
+    ntheta = -y/norm
+    nphi = x/norm
+    
+    # computing the three constants (E, Lz, Q)
+    sqrt_Sigma0 = np.sqrt(cam.Sigma0)
+    sqrt_Delta0 = np.sqrt(cam.Delta0)
+    sqrt_A0 = np.sqrt(cam.A0)
+    
+    omega0 = (2.0 * M * a * cam.r0) / cam.A0
+    Lz = (sqrt_A0 * cam.sin_t0 * nphi) / sqrt_Sigma0
+    E  = np.sqrt((cam.Sigma0 * cam.Delta0) / cam.A0) - omega0 * Lz
+    
+    vtheta0 = sqrt_Sigma0 * ntheta
+    # security to avoid division by 0
+    polar_term = 0.0
+    if np.abs(Lz) > 1e-8:
+        polar_term = Lz * Lz / cam.sin2_t0
+    
+    Q = (vtheta0 * vtheta0) + cam.cos2_t0 * (polar_term - a*a * E*E)
+        
+    # computing initial velocities
+    P0 = E * (cam.r0 * cam.r0 + a*a) - a*Lz
+    K0 = Q + (Lz - a*E) * (Lz - a*E)
+    R0 = P0 * P0 - cam.Delta0 * K0
+    
+    # max(0.0, R0) to avoid a crash sqrt(-1e-16)
+    vr0 = np.sign(nr) * np.sqrt(max(0.0, R0))
+    
+    # final state vector
+    Y0 = (0.0, cam.r0, cam.theta0, 0.0, vr0, vtheta0)
+    
+    return Y0, E, Lz, Q
 
-  r2_a2 = r_c * r_c + a * a
-  A = r2_a2 * r2_a2 - a * a * delt * sin2
-  omega = (2.0 * M * a * r_c) / A
-  alpha = np.sqrt((sig * delt) / A)
-  varpi = np.sqrt(A / sig) * sin_th
+@njit(fastmath=True)
+def trace_ray(Y0, a, M, Q, E, Lz):
+    Y = Y0
+    
+    # critical radii
+    r_horizon = M + np.sqrt(M*M - a*a) # event horizon
+    r_disk_in = 3.8 * M                # internal edge of accretion disk
+    r_disk_out = 13.5 * M              # external edge of accretion disk
+    r_escape = 30.0 * M                # sky limit
+    
+    h = 0.01					       # integration step (dtau)
+    max_steps = 4000                   # max iterations per ray
+    
+    for _ in range(max_steps):
+        prev_r = Y[1]
+        prev_theta = Y[2]
+        
+        # simply reduce the step near the black hole
+        step = h * max(prev_r / 10.0, 0.15)
+        # and we take a RK4 step
+        
+        t, r, theta, phi, vr, vtheta = step_rk4(Y, step, a, M, Q, E, Lz)
+        
+        # Rebond propre aux pôles (theta = 0 et theta = pi)
+        if theta < 0.0:
+            theta = -theta
+            phi += np.pi
+            vtheta = -vtheta
+        elif theta > np.pi:
+            theta = 2.0 * np.pi - theta
+            phi += np.pi
+            vtheta = -vtheta
+            
+        Y = (t, r, theta, phi, vr, vtheta)
+        
+        # 1. Falling in the black hole (black)
+        if r <= r_horizon * 1.02:
+            return 0.0, 0.0, 0.0
+            
+        # 2. going through equatorial plane (theta = pi/2) -> accretion disk
+        if (prev_theta - np.pi/2) * (theta - np.pi/2) <= 0:
+            # linear interpolation
+            t_cross = abs(prev_theta - np.pi/2) / (abs(prev_theta - np.pi/2) + abs(theta - np.pi/2) + 1e-12)
+            r_cross = prev_r + t_cross * (r - prev_r)
+            
+            if r_disk_in <= r_cross <= r_disk_out:
+                # orange yellow shade 
+                rings = 0.6 + 0.4 * np.sin(r_cross * 3.5) * np.cos(r_cross * 1.2)
+                intensity = (1.0 - (r_cross - r_disk_in) / (r_disk_out - r_disk_in)) * rings
+                return 1.0, 0.4 + 0.6 * intensity, 0.1 * intensity
+                
+        # 3. infinity sky (checkerboard)
+        if r > r_escape:
+            phi = Y[3]
+            grid = (int(np.floor(theta * 10)) + int(np.floor(phi * 10))) % 2
+            if grid == 0:
+                return 0.05, 0.05, 0.15
+            else:
+                return 0.1, 0.1, 0.25
+                
+    return 0.0, 0.0, 0.0 # if max iterations reached
 
-  # Vitesse orbitale relativiste beta de la caméra
-  if in_orbit:
-    Omega = np.sqrt(M) / (a * np.sqrt(M) + r_c**1.5)
-    beta = np.clip((varpi / alpha) * (Omega - omega), -0.999, 0.999)
-  else:
-    beta = 0.0
+@njit(parallel=True, fastmath=True)
+def render(width, height, fov, d, cam, M, a):
+    image = np.zeros((height, width, 3))
+    aspect_ratio = width / height
+    for j in prange(height):
+        # y goes from +fov/2 (top) to -fov/2 (bottom)
+        y = (0.5 - (j + 0.5) / height) * fov + 1e-7
+        for i in range(width):
+            # x goes from -fov/2 (left) to +fov/2 (right)
+            x = ((i + 0.5) / width - 0.5) * fov * aspect_ratio
 
-  # Aberration relativiste (Passage caméra -> FIDO)
-  gamma_inv = np.sqrt(1.0 - beta * beta)
-  denom = 1.0 - beta * N_x
-
-  n_F_phi = (N_x - beta) / denom  # Droite (+phi)
-  n_F_r = (gamma_inv * N_z) / denom  # Avant (-r, car N_z < 0)
-  n_F_theta = -(gamma_inv * N_y) / denom  # Haut (+Y correspond à -theta !)
-
-  # Impulsions covariantes dans Boyer-Lindquist
-  p_r = n_F_r * np.sqrt(sig / delt)
-  p_theta = n_F_theta * np.sqrt(sig)
-  p_phi = n_F_phi * varpi
-
-  # Normalisation par l'énergie à l'infini (E = 1.0)
-  E_inf = alpha * 1.0 + omega * p_phi
-  p_r /= E_inf
-  p_theta /= E_inf
-  p_phi /= E_inf
-
-  # Tableaux d'état 2D (height, width)
-  r = np.full((height, width), r_c, dtype=np.float64)
-  theta = np.full((height, width), theta_c, dtype=np.float64)
-  phi = np.full((height, width), phi_c, dtype=np.float64)
-
-  return r, theta, phi, p_r, p_theta, p_phi
-  
-# to define a photon we need 6 vars: (r, th, phi) and (p_r, p_th, p_phi)
-# its energy E = 1 and Lz momentum = p_phi
-
-def compute_derivatives(r, theta, p_r, p_theta, p_phi, a, M):
-	E = 1.0
-	Lz = p_phi
-
-	sin_th = np.sin(theta)
-	cos_th = np.cos(theta)
-	sin2 = np.maximum(sin_th * sin_th, 1e-12)
-	cos2 = cos_th * cos_th
-
-	sig = Sigma(r, a, theta)
-	delt = Delta(r, a, M)
-
-	P = (r * r + a * a) * E - a * Lz
-	Lz_aE = Lz - a * E
-	R_val = P * P - delt * (Lz_aE * Lz_aE)
-	Theta_val = cos2 * (-a * a * E * E + (Lz * Lz) / sin2)
-
-	dr = (delt / sig) * p_r
-	dtheta = p_theta / sig
-	dphi = (2.0 * M * a * r * E - (sig - 2.0 * M * r) * (Lz / sin2)) / (
-	  sig * delt
-	)
-
-	dR_dr = 4.0 * r * E * P - 2.0 * (r - M) * (Lz_aE * Lz_aE)
-	dTheta_dth = 2.0 * cos_th * sin_th * (a * a * E * E - (Lz * Lz) / (sin2 * sin2))
-
-	term_common = delt * p_r * p_r + p_theta * p_theta - R_val / delt - Theta_val
-	d_R_over_Delta = (dR_dr * delt - 2.0 * (r - M) * R_val) / (delt * delt)
-
-	dp_r = -(r - M) * (p_r * p_r) / sig + d_R_over_Delta / (2.0 * sig)
-	dp_theta = dTheta_dth / (2.0 * sig)
-
-	return dr, dtheta, dphi, dp_r, dp_theta
-	
-def init_photon_interstellar(
-    r_c, theta_c, phi_c, N_x, N_y, N_z, a, M, in_orbit=True
-):
-	sin_th = np.sin(theta_c)
-	cos_th = np.cos(theta_c)
-	sin2 = sin_th * sin_th
-
-	sig = Sigma(r_c, a, theta_c)
-	delt = Delta(r_c, a, M)
-
-	# Geometrical parameters FIDO
-	A = (r_c * r_c + a * a) ** 2 - a * a * delt * sin2
-	omega = (2.0 * M * a * r_c) / A  
-	alpha = np.sqrt((sig * delt) / A)
-	varpi = np.sqrt(A / sig) * sin_th 
-
-	#relativistic orbital speed
-	if in_orbit:
-	# Relativistic Keplerian angular speed
-		Omega = np.sqrt(M) / (a * np.sqrt(M) + r_c**1.5)
-		beta = (varpi / alpha) * (Omega - omega)
-		# numerical security
-		beta = np.clip(beta, -0.999, 0.999)
-	else:
-		beta = 0.0
-
-	# relativistic aberration : Cam (N) to FIDO (n_F) (Équation A.9)
-	# align cm dir on phi
-	gamma_inv = np.sqrt(1.0 - beta * beta)
-	denom = 1.0 - beta * N_x  # N_x est aligné avec la direction du mouvement (phi)
-
-	# n_F is the direction of propagation of the photon in inverse time
-	n_F_phi = (-N_x + beta) / denom
-	n_F_r = -(gamma_inv * N_z) / denom  # Cam's Z axis points towards r
-	n_F_theta = (gamma_inv * N_y) / denom  # Axis Y (top) opposed to theta (sud)
-
-	# useful later
-	redshift_factor = alpha * np.sqrt(1.0 - beta * beta) / denom
-
-	# Conversion from Fido to relativity
-	# we put E_fido = 1.0 locally
-	p_r = n_F_r * np.sqrt(sig / delt)
-	p_theta = n_F_theta * np.sqrt(sig)
-	p_phi = n_F_phi * varpi
-
-	# global enery conserved 
-	E_inf = alpha * 1.0 + omega * p_phi
-
-	# Normalisation for E = 1
-	p_r /= E_inf
-	p_theta /= E_inf
-	p_phi /= E_inf
-
-	# initial state of the photon and redshift for color rendering
-	state = np.array([r_c, theta_c, phi_c, p_r, p_theta, p_phi])
-	return state, redshift_factor
-	
-	
-def step_rk4(r, theta, phi, p_r, p_theta, p_phi, h, a, M):
-  k1_r, k1_th, k1_ph, k1_pr, k1_pth = compute_derivatives(
-      r, theta, p_r, p_theta, p_phi, a, M
-  )
-  k2_r, k2_th, k2_ph, k2_pr, k2_pth = compute_derivatives(
-      r + 0.5 * h * k1_r,
-      theta + 0.5 * h * k1_th,
-      p_r + 0.5 * h * k1_pr,
-      p_theta + 0.5 * h * k1_pth,
-      p_phi,
-      a,
-      M,
-  )
-  k3_r, k3_th, k3_ph, k3_pr, k3_pth = compute_derivatives(
-      r + 0.5 * h * k2_r,
-      theta + 0.5 * h * k2_th,
-      p_r + 0.5 * h * k2_pr,
-      p_theta + 0.5 * h * k2_pth,
-      p_phi,
-      a,
-      M,
-  )
-  k4_r, k4_th, k4_ph, k4_pr, k4_pth = compute_derivatives(
-      r + h * k3_r,
-      theta + h * k3_th,
-      p_r + h * k3_pr,
-      p_theta + h * k3_pth,
-      p_phi,
-      a,
-      M,
-  )
-
-  r += (h / 6.0) * (k1_r + 2.0 * k2_r + 2.0 * k3_r + k4_r)
-  theta += (h / 6.0) * (k1_th + 2.0 * k2_th + 2.0 * k3_th + k4_th)
-  phi += (h / 6.0) * (k1_ph + 2.0 * k2_ph + 2.0 * k3_ph + k4_ph)
-  p_r += (h / 6.0) * (k1_pr + 2.0 * k2_pr + 2.0 * k3_pr + k4_pr)
-  p_theta += (h / 6.0) * (k1_pth + 2.0 * k2_pth + 2.0 * k3_pth + k4_pth)
-
-  return r, theta, phi, p_r, p_theta
-
-
-# ============================================================================
-# 3. VOÛTE CÉLESTE & PROGRAMME PRINCIPAL (def main)
-# ============================================================================
-
-
-def sample_sky(theta, phi):
-  """Voûte céleste avec repliement sphérique correct aux pôles."""
-  # Ramène theta dans [0, 2*pi]
-  th = np.mod(theta, 2.0 * np.pi)
-  ph = phi.copy()
-
-  # Si th > pi, on a franchi un pôle : on replie th dans [0, pi] et on tourne phi de pi
-  over_pole = th > np.pi
-  th[over_pole] = 2.0 * np.pi - th[over_pole]
-  ph[over_pole] += np.pi
-
-  u = np.mod(ph, 2.0 * np.pi)
-  v = th
-
-  # Lignes de grille douces
-  grid_u = np.abs(np.cos(u * 6.0)) ** 32
-  grid_v = np.abs(np.cos(v * 6.0)) ** 32
-  grid = np.maximum(grid_u, grid_v)
-
-  galactic_band = np.exp(-(((v - np.pi / 2.0) * 4.0) ** 2))
-
-  r = np.clip(15 + galactic_band * 90 + grid * 160, 0, 255) / 255.0
-  g = np.clip(20 + galactic_band * 110 + grid * 180, 0, 255) / 255.0
-  b = np.clip(45 + galactic_band * 180 + grid * 220, 0, 255) / 255.0
-
-  return np.stack([r, g, b], axis=-1)
-
+            Y0, E, Lz, Q = init_ray(x, y, d, cam, M, a)
+            r_col, g_col, b_col = trace_ray(Y0, a, M, Q, E, Lz)
+            image[j, i, 0] = r_col
+            image[j, i, 1] = g_col
+            image[j, i, 2] = b_col
+    return image
 
 def main():
-  # Paramètres de rendu
-  WIDTH, HEIGHT = 600, 300
-  FOV = 45.0
-  MAX_STEPS = 2000
-  R_MAX = 35.0
-
-  # Paramètres du trou noir de Kerr
-  M = 1.0
-  a = 0.95
-  r_plus = M + np.sqrt(M * M - a * a)
-
-  # Paramètres de l'étoile en orbite
-  star_r = 7.0
-  star_theta = np.pi
-  star_phi = 2.8  # Placée derrière le trou noir pour observer l'effet de lentille
-  star_radius = 1.3
-
-  rho_s = np.sqrt(star_r**2 + a**2)
-  star_x = rho_s * np.sin(star_theta) * np.cos(star_phi)
-  star_y = rho_s * np.sin(star_theta) * np.sin(star_phi)
-  star_z = star_r * np.cos(star_theta)
-
-  # Position de la caméra
-  cam_r = 22.0
-  cam_theta = np.pi / 2.0 - 1.0
-  cam_phi = 0.0
-  camera_in_orbit = False  # Mets True pour activer l'aberration relativiste
-
-  print(f"Initialisation de {WIDTH * HEIGHT} photons...")
-  r, theta, phi, p_r, p_theta, p_phi = init_photons_grid(
-      WIDTH, HEIGHT, FOV, cam_r, cam_theta, cam_phi, a, M, camera_in_orbit
-  )
-
-  # Image finale et masques d'état des rayons
-  image = np.zeros((HEIGHT, WIDTH, 3), dtype=np.float64)
-  active = np.ones((HEIGHT, WIDTH), dtype=bool)
-
-  print("Intégration des géodésiques (RK4)...")
-  for step in range(MAX_STEPS):
-    if not np.any(active):
-      break
-
-    # 1. Capture par l'horizon des événements
-    hit_horizon = active & (r <= r_plus * 1.02)
-    active[hit_horizon] = False
-
-    # 2. Collision avec l'étoile en orbite
-    rho = np.sqrt(r * r + a * a)
-    sin_th = np.sin(theta)
-    px = rho * sin_th * np.cos(phi)
-    py = rho * sin_th * np.sin(phi)
-    pz = r * np.cos(theta)
-
-    dist_sq = (px - star_x) ** 2 + (py - star_y) ** 2 + (pz - star_z) ** 2
-    hit_star = active & (dist_sq <= star_radius**2)
-
-    if np.any(hit_star):
-      limb = 1.0 - (dist_sq[hit_star] / (star_radius**2))
-      image[hit_star, 0] = 1.0
-      image[hit_star, 1] = (180 + 75 * limb) / 255.0
-      image[hit_star, 2] = (80 + 175 * limb) / 255.0
-      active[hit_star] = False
-
-    # 3. Échappement vers la voûte céleste
-    hit_sky = active & (r >= R_MAX)
-    if np.any(hit_sky):
-      sky_colors = sample_sky(theta[hit_sky], phi[hit_sky])
-      image[hit_sky] = sky_colors
-      active[hit_sky] = False
-
-    # 4. Avancement RK4 uniquement sur les rayons encore actifs
-    if np.any(active):
-      h = np.clip(0.04 * (r[active] - r_plus), 0.005, 0.12)
-      (
-          r[active],
-          theta[active],
-          phi[active],
-          p_r[active],
-          p_theta[active],
-      ) = step_rk4(
-          r[active],
-          theta[active],
-          phi[active],
-          p_r[active],
-          p_theta[active],
-          p_phi[active],
-          h,
-          a,
-          M,
-      )
-
-  print("Rendu terminé !")
-  plt.figure(figsize=(10, 5.6))
-  plt.imshow(image)
-  plt.axis("off")
-  plt.title(f"Trou noir de Kerr (a={a}) & Étoile en orbite")
-  plt.tight_layout()
-  plt.savefig("kerr_python_render.png", dpi=150, bbox_inches="tight")
-  plt.show()
-
+    # Phy params
+    M = 1.0
+    a = 0.6
+    
+    # Cam
+    r_cam = 15.0
+    theta_cam = np.deg2rad(86.5)
+    cam = init_cam(r_cam, theta_cam, a, M)
+    
+    # image resolution
+    width, height = 1920, 1080
+    
+    # (FOV)
+    fov = 0.9
+    d = 1.0
+    
+    print("Rendering...")
+    image = render(width, height, fov, d, cam, M, a)
+    print("Rendering Finished!")
+    
+    # Affichage
+    plt.figure(figsize=(16, 9))
+    plt.imshow(np.clip(image, 0.0, 1.0), interpolation='nearest')
+    plt.title(f"Kerr Black-Hole({width}x{height} px, a={a})")
+    plt.axis('off')
+    plt.imsave("Blackhole.png", np.clip(image, 0.0, 1.0))
+    print("Image saved : Blackhole.png")
 
 if __name__ == "__main__":
-  main()	
-	
-	
-	
-	
+    main()
