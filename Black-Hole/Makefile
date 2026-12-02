@@ -1,50 +1,38 @@
-# 1. Configuration variables
-CXX = g++
-CC  = gcc
-CXXFLAGS = -w -Wall -Wextra -std=c++17 -O3 -fopenmp
+# 1. Compiler & Flags Configuration
+CXX      = g++
+CC       = gcc
+CXXFLAGS = -Wall -Wextra -std=c++17 -O3
 CFLAGS   = -O3
 
-# 1b. Intel MKL Parameters (Absolute Paths avec retours à la ligne)
-MKL_INC  = -I/opt/intel/oneapi/mkl/latest/include
-MKL_LIBS = -L/opt/intel/oneapi/mkl/latest/lib/intel64 \
-           -L/opt/intel/oneapi/compiler/latest/lib \
-           -Wl,-rpath,/opt/intel/oneapi/mkl/latest/lib/intel64 \
-           -Wl,-rpath,/opt/intel/oneapi/compiler/latest/lib \
-           -lmkl_rt -liomp5 -lpthread -lm -ldl
-
-# 2. For python, numpy, Eigen3 and ldfgs
-
-PYTHON_INC  = $(shell python3.14-config --cflags --embed)
-PYTHON_LIBS = $(shell python3.14-config --ldflags --embed)
-NUMPY_INC   = -I$(shell python3.14 -c "import numpy; print(numpy.get_include())")
-EIGEN_INC   = -I/usr/include/eigen3
-LDLIBS 		= -lglfw -lGL
+# 2. Includes & Libraries (GLFW, OpenGL, GLAD)
 GLAD_INC = -I./glad/include
+LDLIBS   = -lglfw -lGL -ldl -lpthread -lm
 
-
-# all the flags for inclusion unites
-ALL_INCLUDES = $(PYTHON_INC) $(NUMPY_INC) $(MKL_INC) $(EIGEN_INC) $(GLAD_INC)
-
+# Header files tracked for automatic recompilation
+HEADERS  = Shaders.h ScreenQuad.h KerrCamera.h
 
 # ==============================================================================
-# Compilation Rules 
+# Compilation Rules
 # ==============================================================================
 
-# Rule 1 : Final executable depends on the file object .o
+# Rule 1: Link object files into final executable
 Black_Hole: Black_Hole.o glad.o
-	$(CXX) $(CXXFLAGS) Black_Hole.o glad.o -o Black_Hole \
-		$(PYTHON_LIBS) \
-		$(MKL_LIBS)    \
-		$(LDLIBS)
+	$(CXX) $(CXXFLAGS) Black_Hole.o glad.o -o Black_Hole $(LDLIBS)
 
-# Rule 2 : Transform the .cpp in .o compilation alone with -c
-Black_Hole.o: main.cc
-	$(CXX) $(CXXFLAGS) $(ALL_INCLUDES) -c main.cc -o Black_Hole.o
-	
+# Rule 2: Compile main.cc (recompiles if main.cc or any .h changes)
+Black_Hole.o: main.cc $(HEADERS)
+	$(CXX) $(CXXFLAGS) $(GLAD_INC) -c main.cc -o Black_Hole.o
+
+# Rule 3: Compile GLAD C loader
 glad.o: glad/src/glad.c
 	$(CC) $(CFLAGS) $(GLAD_INC) -c glad/src/glad.c -o glad.o
-	
-# Rule 3 : Cleaning the project
+
+# Rule 4: Build and run immediately
+run: Black_Hole
+	./Black_Hole
+
+# Rule 5: Clean build artifacts
 clean:
-	rm -f Black_Hole.o Black_Hole
+	rm -f Black_Hole.o glad.o Black_Hole
+
 
