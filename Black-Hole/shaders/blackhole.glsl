@@ -1,15 +1,22 @@
 #version 330 core
-in vec2 v_uv;
 out vec4 FragColor;
 
-// Screen & Physics Uniforms
+// Screen & Render Uniforms (sent from main.cc)
 uniform vec2 u_resolution;
+uniform float u_time;
+uniform float u_aspect;
+uniform bool u_highRes;
+
+uniform float u_cam_phi0;
+uniform vec3 u_camForward; // (r_hat, theta_hat, phi_hat)
+uniform vec3 u_camRight;
+uniform vec3 u_camUp;
+
+// Physics & Precomputed Camera Metric Uniforms (sent from KerrCamer.h)
 uniform float u_M;
 uniform float u_a;
 uniform float u_fov;
 uniform float u_d;
-
-// Precomputed Camera Metric Uniforms
 uniform float u_cam_r0;
 uniform float u_cam_theta0;
 uniform float u_cam_sin_t0;
@@ -24,7 +31,7 @@ const float PI = 3.14159265359;
 const float HALF_PI = 1.57079632679;
 const float TWO_PI = 6.28318530718;
 
-// 6D State Vector packed into native GPU vector types for SIMD speed
+// 6D State Vector packed into native GPU vector types
 struct State {
     vec4 pos; // x: t, y: r, z: theta, w: phi
     vec2 vel; // x: vr, y: vtheta
@@ -40,7 +47,7 @@ float Delta(float r, float a, float M) {
     return r * r - 2.0 * M * r + a * a;
 }
 
-// Geodesic equations of motion (replaces F)
+// Geodesic equations of motion
 State F(State Y, float a, float M, ConstantsOfMotion c) {
     float r = Y.pos.y;
     float theta = Y.pos.z;
@@ -74,7 +81,6 @@ State F(State Y, float a, float M, ConstantsOfMotion c) {
     return dY;
 }
 
-// Helper for RK4 linear combination
 State addState(State a, State b, float scale) {
     State res;
     res.pos = a.pos + b.pos * scale;
@@ -98,26 +104,29 @@ State step_rk4(State Y, float h, float a, float M, ConstantsOfMotion c) {
     return nextY;
 }
 
-// Initialize ray state and Carter constants (replaces init_ray)
+// Initialize ray state and Carter constants
 void init_ray(float x, float y, out State Y0, out ConstantsOfMotion c) {
-    float norm = sqrt(x * x + y * y + u_d * u_d);
-    float nr = -u_d / norm;
-    float ntheta = -y / norm;
-    float nphi = x / norm;
+    // 1. Ray direction in camera's 3D orthonormal frame (Eq. A.8)
+    vec3 rayCam = normalize(vec3(x, y, u_d));
+
+    // 2. Transform ray direction into FIDO local orthonormal basis {e_r, e_theta, e_phi} (Eq. A.10)
+    // Note: u_camUp already points toward -e_theta, so signs match Boyer-Lindquist basis directly
+    vec3 nF = rayCam.x * u_camRight + rayCam.y * u_camUp + rayCam.z * u_camForward;
+    
+    float nr = nF.x;
+    float ntheta = nF.y;
+    float nphi = nF.z;
 
     float sqrt_Sigma0 = sqrt(u_cam_Sigma0);
     float sqrt_A0 = sqrt(u_cam_A0);
 
+    // 3. Canonical momenta & Carter constants (Eqs. A.11 & A.12)
     float omega0 = (2.0 * u_M * u_a * u_cam_r0) / u_cam_A0;
     c.Lz = (sqrt_A0 * u_cam_sin_t0 * nphi) / sqrt_Sigma0;
     c.E = sqrt((u_cam_Sigma0 * u_cam_Delta0) / u_cam_A0) - omega0 * c.Lz;
 
     float vtheta0 = sqrt_Sigma0 * ntheta;
-    float polar_term = 0.0;
-    if (abs(c.Lz) > 1e-7) {
-        polar_term = (c.Lz * c.Lz) / u_cam_sin2_t0;
-    }
-
+    float polar_term = (abs(c.Lz) > 1e-7) ? (c.Lz * c.Lz) / u_cam_sin2_t0 : 0.0;
     c.Q = (vtheta0 * vtheta0) + u_cam_cos2_t0 * (polar_term - u_a * u_a * c.E * c.E);
 
     float P0 = c.E * (u_cam_r0 * u_cam_r0 + u_a * u_a) - u_a * c.Lz;
@@ -127,27 +136,37 @@ void init_ray(float x, float y, out State Y0, out ConstantsOfMotion c) {
 
     float vr0 = sign(nr) * sqrt(max(0.0, R0));
 
-    Y0.pos = vec4(0.0, u_cam_r0, u_cam_theta0, 0.0);
+    // Start integration at camera's current (r0, theta0, phi0)
+    Y0.pos = vec4(0.0, u_cam_r0, u_cam_theta0, u_cam_phi0);
     Y0.vel = vec2(vr0, vtheta0);
 }
 
-// Main ray integration loop (replaces trace_ray)
+// Stabilized ray integration loop for float32 GPU
+// Stabilized & optimized ray integration loop for close-range camera
 vec3 trace_ray(State Y0, ConstantsOfMotion c) {
     State Y = Y0;
 
     float r_horizon = u_M + sqrt(u_M * u_M - u_a * u_a);
     float r_disk_in = 3.8 * u_M;
     float r_disk_out = 13.5 * u_M;
-    float r_escape = 30.0 * u_M;
+    
+    // Dynamic escape radius: no need to integrate far beyond the camera or disk
+    float r_escape = max(22.0 * u_M, u_cam_r0 * 1.25);
 
-    float h = 0.015; // Slightly larger base step for smooth iGPU framerate
-    int max_steps = 2500;
+    float h = u_highRes ? 0.008 : 0.015;
+    int max_steps = u_highRes ? 2500 : 1200;
 
     for (int i = 0; i < max_steps; i++) {
         float prev_r = Y.pos.y;
         float prev_theta = Y.pos.z;
 
-        float step = h * max(prev_r / 10.0, 0.15);
+        // 1. Adaptive step: keep fine steps across the entire accretion disk, boost only after r_disk_out
+        float dist_factor = max((prev_r - r_horizon) / 10.0, 0.06);
+        float pole_factor = max(sin(prev_theta), 0.22);
+        float escape_boost = (Y.vel.x > 0.0 && prev_r > r_disk_out) ? 2.5 : 1.0;
+        
+        float step = h * dist_factor * pole_factor * escape_boost;
+
         Y = step_rk4(Y, step, u_a, u_M, c);
 
         // Pole bounce handling
@@ -164,47 +183,61 @@ vec3 trace_ray(State Y0, ConstantsOfMotion c) {
         float r = Y.pos.y;
         float theta = Y.pos.z;
 
-        // 1. Event Horizon hit
-        if (r <= r_horizon * 1.02) {
-            return vec3(0.0, 0.0, 0.0);
+        // Safety check against NaN/Inf
+        if (isnan(r) || isinf(r)) {
+            return vec3(0.0);
         }
 
-        // 2. Equatorial plane crossing (Accretion Disk)
-        if ((prev_theta - HALF_PI) * (theta - HALF_PI) <= 0.0) {
-            float d1 = abs(prev_theta - HALF_PI);
-            float d2 = abs(theta - HALF_PI);
-            float t_cross = d1 / (d1 + d2 + 1e-7);
-            float r_cross = prev_r + t_cross * (r - prev_r);
+        // 2. Event Horizon & Trapped Photon Early-Exit
+        // Any inward-moving photon (vr < 0) below 1.25 * r_horizon is doomed
+        if (r <= r_horizon * 1.02) {
+            return vec3(0.0);
+        }
 
-            if (r_disk_in <= r_cross && r_cross <= r_disk_out) {
-                float rings = 0.6 + 0.4 * sin(r_cross * 3.5) * cos(r_cross * 1.2);
-                float intensity = (1.0 - (r_cross - r_disk_in) / (r_disk_out - r_disk_in)) * rings;
-                return vec3(1.0, 0.4 + 0.6 * intensity, 0.1 * intensity);
+        // 3. Equatorial plane crossing (Accretion Disk with smooth anti-aliased edges)
+        if (i > 0 && abs(r - prev_r) < 2.0 * u_M) {
+            if ((prev_theta - HALF_PI) * (theta - HALF_PI) <= 0.0) {
+                float d1 = abs(prev_theta - HALF_PI);
+                float d2 = abs(theta - HALF_PI);
+                float t_cross = d1 / (d1 + d2 + 1e-7);
+                float r_cross = prev_r + t_cross * (r - prev_r);
+
+                if (r_disk_in <= r_cross && r_cross <= r_disk_out) {
+                    // Smooth fade-in at inner edge and smooth fade-out at outer edge
+                    float inner_fade = smoothstep(r_disk_in, r_disk_in + 0.5 * u_M, r_cross);
+                    float outer_fade = 1.0 - smoothstep(r_disk_out - 0.5 * u_M, r_disk_out, r_cross);
+                    float edge_mask = inner_fade * outer_fade;
+
+                    float rings = 0.6 + 0.4 * sin(r_cross * 3.5) * cos(r_cross * 1.2);
+                    float radial_grad = 1.0 - (r_cross - r_disk_in) / (r_disk_out - r_disk_in);
+                    float intensity = radial_grad * rings * edge_mask;
+
+                    vec3 diskColor = vec3(1.0, 0.4 + 0.6 * intensity, 0.1 * intensity) * edge_mask;
+                    
+                    // Blend smoothly with the background sky at the outer rim
+                    vec3 skyBg = vec3(0.05, 0.05, 0.15);
+                    return mix(skyBg, diskColor, edge_mask);
+                }
             }
         }
 
-        // 3. Escape to infinity (Celestial sphere checkerboard)
+        // 4. Escape to infinity (Celestial sphere)
         if (r > r_escape) {
             float phi = Y.pos.w;
-            // Use mod() instead of % in GLSL
             float grid = mod(floor(theta * 10.0) + floor(phi * 10.0), 2.0);
-            if (abs(grid) < 0.5) {
-                return vec3(0.05, 0.05, 0.15);
-            } else {
-                return vec3(0.1, 0.1, 0.25);
-            }
+            return (abs(grid) < 0.5) ? vec3(0.05, 0.05, 0.15) : vec3(0.1, 0.1, 0.25);
         }
     }
 
-    return vec3(0.0, 0.0, 0.0);
+    return vec3(0.0);
 }
 
 void main() {
-    float aspect_ratio = u_resolution.x / u_resolution.y;
+    // Centered normalized screen coordinates in [-0.5, 0.5]
+    vec2 uv = (gl_FragCoord.xy / u_resolution) - 0.5;
     
-    // Match Python coordinate mapping: v_uv.y is 0 at bottom, 1 at top
-    float x = (v_uv.x - 0.5) * u_fov * aspect_ratio;
-    float y = (v_uv.y - 0.5) * u_fov + 1e-6;
+    float x = uv.x * u_fov * u_aspect + 1e-4;
+	float y = uv.y * u_fov + 1e-5;
 
     State Y0;
     ConstantsOfMotion c;
@@ -213,4 +246,5 @@ void main() {
     vec3 color = trace_ray(Y0, c);
     FragColor = vec4(clamp(color, 0.0, 1.0), 1.0);
 }
+
 

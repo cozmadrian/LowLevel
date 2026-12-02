@@ -10,12 +10,81 @@
 using namespace std;
 
 // Global flags and simulation state
+// Global flags and simulation state
 bool isHighRes = false;
 bool reloadShaderRequested = false;
 
+// Interactive preview state (drops to Low Res while moving or resizing)
+double lastInteractionTime = 0.0;
+bool wasHighResBeforeInteraction = false;
+
+int currentTile = 0;
+const int TOTAL_TILES = 12;
 float M = 1.0f;
 float a = 0.99f;
 KerrCam camera(20.0f, 82.0f);
+
+// Temporarily switch to Low Res during movement or window resizing
+void triggerInteractivePreview() {
+	currentTile = 0;
+    if (isHighRes) {
+        wasHighResBeforeInteraction = true;
+        isHighRes = false;
+    }
+    lastInteractionTime = glfwGetTime();
+}
+
+// Mouse state variables (add at top of main.cc)
+bool mouseCaptured = false;
+double lastMouseX = 400.0, lastMouseY = 400.0;
+bool firstMouse = true;
+double lastFrameTime = 0.0;
+
+// Mouse click callback: Right-click or Left-click toggles free mouse look
+void mouse_button_callback(GLFWwindow* window, int button, int action, int mods) {
+    if (button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_PRESS) {
+        mouseCaptured = !mouseCaptured;
+        firstMouse = true;
+        glfwSetInputMode(window, GLFW_CURSOR, mouseCaptured ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
+    }
+}
+
+// Mouse movement callback: rotates camera yaw & pitch
+void cursor_pos_callback(GLFWwindow* window, double xpos, double ypos) {
+    if (!mouseCaptured) return;
+
+    if (firstMouse) {
+        lastMouseX = xpos;
+        lastMouseY = ypos;
+        firstMouse = false;
+    }
+
+    float xoffset = (float)(xpos - lastMouseX);
+    float yoffset = (float)(lastMouseY - ypos); // Reversed since y-coordinates go bottom-to-top
+    lastMouseX = xpos;
+    lastMouseY = ypos;
+
+    camera.processMouse(xoffset, yoffset);
+    triggerInteractivePreview();
+}
+
+// Smooth continuous 3D movement (called every frame inside while loop)
+void processContinuousMovement(GLFWwindow* window, float deltaTime) {
+    float forward = 0.0f, right = 0.0f, up = 0.0f;
+    float moveSpeed = 10.0f * deltaTime;
+
+    if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS) forward += 1.0f;
+    if (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS) forward -= 1.0f;
+    if (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS) right   += 1.0f;
+    if (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS) right   -= 1.0f;
+    if (glfwGetKey(window, GLFW_KEY_SPACE) == GLFW_PRESS)      up += 1.0f;
+    if (glfwGetKey(window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS) up -= 1.0f;
+
+    if (forward != 0.0f || right != 0.0f || up != 0.0f) {
+        camera.move3D(forward, right, up, moveSpeed);
+        triggerInteractivePreview();
+    }
+}
 
 void key_callback(GLFWwindow* window, int key, int scancode, int action, int mods) {
     if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS)
@@ -23,6 +92,8 @@ void key_callback(GLFWwindow* window, int key, int scancode, int action, int mod
         
     if (key == GLFW_KEY_H && action == GLFW_PRESS) {
         isHighRes = !isHighRes;
+        wasHighResBeforeInteraction = false;
+        currentTile = 0; // Reset progressive tile counter when toggling High Res
         cout << "Mode: " << (isHighRes ? "HIGH RES" : "LOW RES") << endl;
     }
 
@@ -31,15 +102,28 @@ void key_callback(GLFWwindow* window, int key, int scancode, int action, int mod
         cout << "Reloading shaders from disk..." << endl;
     }
 
+    // Adjust camera inclination (theta0 in radians) or black hole spin (a)
     if (action == GLFW_PRESS || action == GLFW_REPEAT) {
-        if (key == GLFW_KEY_UP)    camera.theta0_deg = max(5.0f, camera.theta0_deg - 2.0f);
-        if (key == GLFW_KEY_DOWN)  camera.theta0_deg = min(175.0f, camera.theta0_deg + 2.0f);
-        if (key == GLFW_KEY_RIGHT) a = min(0.998f, a + 0.02f);
-        if (key == GLFW_KEY_LEFT)  a = max(0.0f, a - 0.02f);
-        if (key == GLFW_KEY_W)     camera.r0 = max(4.0f, camera.r0 - 1.0f);
-        if (key == GLFW_KEY_S)     camera.r0 = min(60.0f, camera.r0 + 1.0f);
+        bool moved = false;
+        if (key == GLFW_KEY_UP)    { camera.theta0 = max(0.05f, camera.theta0 - 0.03f); moved = true; }
+        if (key == GLFW_KEY_DOWN)  { camera.theta0 = min(3.09f, camera.theta0 + 0.03f); moved = true; }
+        if (key == GLFW_KEY_RIGHT) { a = min(0.998f, a + 0.02f); moved = true; }
+        if (key == GLFW_KEY_LEFT)  { a = max(0.0f, a - 0.02f); moved = true; }
+
+        if (moved) {
+            triggerInteractivePreview();
+        }
     }
 }
+
+// Automatically triggered when the OS window is resized
+void framebuffer_size_callback(GLFWwindow* window, int width, int height) {
+    if (width > 0 && height > 0) {
+        glViewport(0, 0, width, height);
+    }
+    triggerInteractivePreview();
+}
+
 
 int main() {
     glfwInit();
@@ -57,7 +141,10 @@ int main() {
     }
     glfwMakeContextCurrent(window);
     glfwSetKeyCallback(window, key_callback);
-
+    glfwSetMouseButtonCallback(window, mouse_button_callback);
+	glfwSetCursorPosCallback(window, cursor_pos_callback);
+	glfwSetFramebufferSizeCallback(window, framebuffer_size_callback);
+	
     if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress)) {
         cout << "Failed to initialize GLAD" << endl;
         return -1;
@@ -68,8 +155,8 @@ int main() {
     ScreenQuad screenQuad;
 
     // Offscreen Framebuffer Object (FBO) for fast low-resolution preview
-    int lowHeight = 150;
-    int lowWidth = 150;
+    int lowHeight = 220;
+    int lowWidth = 120;
 
     unsigned int fbo, lowResTexture;
     glGenFramebuffers(1, &fbo);
@@ -83,22 +170,55 @@ int main() {
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, lowResTexture, 0);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
+	// Persistent FBO for progressive High-Res rendering
+    unsigned int highResFbo, highResTexture;
+    int highWidth = 800, highHeight = 800;
+    glGenFramebuffers(1, &highResFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, highResFbo);
+
+    glGenTextures(1, &highResTexture);
+    glBindTexture(GL_TEXTURE_2D, highResTexture);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, highWidth, highHeight, 0, GL_RGB, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, highResTexture, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+
     // Main render loop
     while (!glfwWindowShouldClose(window)) {
+		
+		double currentTime = glfwGetTime();
+		float deltaTime = (float)(currentTime - lastFrameTime);
+		lastFrameTime = currentTime;
+		processContinuousMovement(window, deltaTime);
+
+		int winWidth, winHeight;
+		glfwGetFramebufferSize(window, &winWidth, &winHeight);
+
+		// Skip rendering when window is minimized or 0x0 (prevents black screen)
+		if (winWidth <= 0 || winHeight <= 0) {
+			glfwPollEvents();
+			continue;
+		}
+
+		// Automatically restore High Res 0.3s after user stops moving or resizing
+		if (wasHighResBeforeInteraction && (currentTime - lastInteractionTime) > 0.3) {
+			isHighRes = true;
+			wasHighResBeforeInteraction = false;
+		}
+
         if (reloadShaderRequested) {
             glDeleteProgram(blackHoleShader.ID);
             blackHoleShader = Shader("shaders/vertex.glsl", "shaders/blackhole.glsl");
             reloadShaderRequested = false;
         }
-
-        float currentTime = (float)glfwGetTime();
-        int winWidth, winHeight;
-        glfwGetFramebufferSize(window, &winWidth, &winHeight);
+        
         float aspect = (winHeight > 0) ? (float)winWidth / (float)winHeight : 1.0f;
 
         // Bind shader and update uniforms
         blackHoleShader.use();
-        blackHoleShader.setFloat("u_time", currentTime);
+        blackHoleShader.setFloat("u_time", (float)currentTime);
         blackHoleShader.setFloat("u_aspect", aspect);
         blackHoleShader.setBool("u_highRes", isHighRes);
         blackHoleShader.setFloat("u_M", M);
@@ -108,11 +228,42 @@ int main() {
         camera.uploadUniforms(blackHoleShader, a, M);
 
         if (isHighRes) {
-            glBindFramebuffer(GL_FRAMEBUFFER, 0);
-            glViewport(0, 0, winWidth, winHeight);
-            blackHoleShader.setVec2("u_resolution", (float)winWidth, (float)winHeight);
-            screenQuad.draw();
+            // Resize High-Res texture only if window dimensions changed
+            if (winWidth != highWidth || winHeight != highHeight) {
+                highWidth = winWidth;
+                highHeight = winHeight;
+                glBindTexture(GL_TEXTURE_2D, highResTexture);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, highWidth, highHeight, 0, GL_RGB, GL_UNSIGNED_BYTE, NULL);
+                currentTile = 0;
+            }
+
+            glBindFramebuffer(GL_FRAMEBUFFER, highResFbo);
+            glViewport(0, 0, highWidth, highHeight);
+            blackHoleShader.setVec2("u_resolution", (float)highWidth, (float)highHeight);
+
+            // Render ONLY ONE horizontal slice per frame if not finished yet
+            if (currentTile < TOTAL_TILES) {
+                int sliceHeight = (highHeight + TOTAL_TILES - 1) / TOTAL_TILES;
+                int yStart = currentTile * sliceHeight;
+                int actualHeight = min(sliceHeight, highHeight - yStart);
+
+                if (actualHeight > 0) {
+                    glEnable(GL_SCISSOR_TEST);
+                    glScissor(0, yStart, highWidth, actualHeight);
+                    screenQuad.draw();
+                    glDisable(GL_SCISSOR_TEST);
+                }
+                currentTile++;
+            }
+
+            // Copy the progressively completed High-Res image to the screen
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, highResFbo);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+            glBlitFramebuffer(0, 0, highWidth, highHeight,
+                              0, 0, winWidth, winHeight,
+                              GL_COLOR_BUFFER_BIT, GL_NEAREST);
         } else {
+            // Fast Low-Res preview mode
             int targetLowWidth = max(1, (int)(lowHeight * aspect));
             if (targetLowWidth != lowWidth) {
                 lowWidth = targetLowWidth;
@@ -127,10 +278,11 @@ int main() {
 
             glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-            glBlitFramebuffer(0, 0, lowWidth, lowHeight, 
-                              0, 0, winWidth, winHeight, 
+            glBlitFramebuffer(0, 0, lowWidth, lowHeight,
+                              0, 0, winWidth, winHeight,
                               GL_COLOR_BUFFER_BIT, GL_NEAREST);
         }
+
 
         glfwSwapBuffers(window);
         glfwPollEvents();
