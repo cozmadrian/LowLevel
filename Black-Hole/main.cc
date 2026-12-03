@@ -7,6 +7,9 @@
 #include "ScreenQuad.h"
 #include "KerrCamera.h"
 
+#define STB_IMAGE_IMPLEMENTATION
+#include <stb/stb_image.h>
+
 using namespace std;
 
 // Global flags and simulation state
@@ -20,8 +23,8 @@ bool wasHighResBeforeInteraction = false;
 
 int currentTile = 0;
 const int TOTAL_TILES = 12;
-float M = 1.0f;
-float a = 0.99f;
+float M = 1.5f;
+float a = 0.6f;
 KerrCam camera(20.0f, 82.0f);
 
 // Temporarily switch to Low Res during movement or window resizing
@@ -68,6 +71,13 @@ void cursor_pos_callback(GLFWwindow* window, double xpos, double ypos) {
     triggerInteractivePreview();
 }
 
+// Two-finger trackpad scroll / mouse wheel: smooth telephoto zoom (FOV)
+void scroll_callback(GLFWwindow* window, double xoffset, double yoffset) {
+    (void)window; (void)xoffset;
+    camera.fov = std::clamp(camera.fov - (float)yoffset * 0.03f, 0.15f, 1.5f);
+    triggerInteractivePreview();
+}
+
 // Smooth continuous 3D movement (called every frame inside while loop)
 void processContinuousMovement(GLFWwindow* window, float deltaTime) {
     float forward = 0.0f, right = 0.0f, up = 0.0f;
@@ -109,6 +119,12 @@ void key_callback(GLFWwindow* window, int key, int scancode, int action, int mod
         if (key == GLFW_KEY_DOWN)  { camera.theta0 = min(3.09f, camera.theta0 + 0.03f); moved = true; }
         if (key == GLFW_KEY_RIGHT) { a = min(0.998f, a + 0.02f); moved = true; }
         if (key == GLFW_KEY_LEFT)  { a = max(0.0f, a - 0.02f); moved = true; }
+		
+	// Inside key_callback, right after updating 'a':
+	char titleBuffer[128];
+	snprintf(titleBuffer, sizeof(titleBuffer), "Kerr Black-Hole | a = %.3f | r0 = %.1f", a, camera.r0);
+	glfwSetWindowTitle(window, titleBuffer);
+
 
         if (moved) {
             triggerInteractivePreview();
@@ -134,15 +150,20 @@ int main() {
     glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GL_TRUE);
 #endif
 
-    GLFWwindow* window = glfwCreateWindow(800, 800, "Kerr Black-Hole Simulation", NULL, NULL);
+    std::string title = "Kerr Black-Hole Simulation | a = " + std::to_string(a);
+	GLFWwindow* window = glfwCreateWindow(1920, 1080, title.c_str(), NULL, NULL);
+
     if (!window) {
         glfwTerminate();
         return -1;
     }
+    
+    // usr inputs
     glfwMakeContextCurrent(window);
     glfwSetKeyCallback(window, key_callback);
     glfwSetMouseButtonCallback(window, mouse_button_callback);
 	glfwSetCursorPosCallback(window, cursor_pos_callback);
+	glfwSetScrollCallback(window, scroll_callback);
 	glfwSetFramebufferSizeCallback(window, framebuffer_size_callback);
 	
     if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress)) {
@@ -153,7 +174,32 @@ int main() {
     // Load your specific shader filenames
     Shader blackHoleShader("shaders/vertex.glsl", "shaders/blackhole.glsl");
     ScreenQuad screenQuad;
+	
+	// Skymap texture
+	unsigned int skyTexture;
+    glGenTextures(1, &skyTexture);
+    glBindTexture(GL_TEXTURE_2D, skyTexture);
 
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+
+    int skyWidth, skyHeight, nrChannels;
+    unsigned char* data = stbi_load("assets/hiptyc_2020_4k_print.jpg", &skyWidth, &skyHeight, &nrChannels, 4);
+    if (data) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, skyWidth, skyHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
+        glGenerateMipmap(GL_TEXTURE_2D);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        cout << "Loaded NASA 4K sky texture (RGBA): " << skyWidth << "x" << skyHeight << endl;
+    } else {
+        cout << "ERROR: Failed to load sky texture!" << endl;
+    }
+    stbi_image_free(data);
+
+    
     // Offscreen Framebuffer Object (FBO) for fast low-resolution preview
     int lowHeight = 220;
     int lowWidth = 120;
@@ -226,7 +272,13 @@ int main() {
 
         // Precompute and upload camera metric constants
         camera.uploadUniforms(blackHoleShader, a, M);
-
+		
+		// uploading the sky texture
+		glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, skyTexture);
+        glUniform1i(glGetUniformLocation(blackHoleShader.ID, "u_skyTex"), 0);
+        
+        // rendering as a function of the resolution
         if (isHighRes) {
             // Resize High-Res texture only if window dimensions changed
             if (winWidth != highWidth || winHeight != highHeight) {

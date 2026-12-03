@@ -31,6 +31,22 @@ const float PI = 3.14159265359;
 const float HALF_PI = 1.57079632679;
 const float TWO_PI = 6.28318530718;
 
+uniform sampler2D u_skyTex;
+// Sample 4K NASA equirectangular starfield panorama
+vec3 sampleSkyFromDir(vec3 dir) {
+    vec3 d = normalize(dir);
+    // Convert 3D unit vector to spherical angles (theta in [0, PI], phi in [0, 2*PI])
+    float theta = acos(clamp(d.z, -1.0, 1.0));
+    float phi = atan(d.y, d.x);
+    if (phi < 0.0) phi += TWO_PI;
+
+    float u = fract(phi / TWO_PI);
+    float v = clamp(theta / PI, 0.001, 0.999);
+    
+    vec3 sky = textureLod(u_skyTex, vec2(u, v), 0.0).rgb;
+    return pow(sky, vec3(0.55)) * 1.3;
+}
+
 // 6D State Vector packed into native GPU vector types
 struct State {
     vec4 pos; // x: t, y: r, z: theta, w: phi
@@ -70,13 +86,12 @@ State F(State Y, float a, float M, ConstantsOfMotion c) {
     dY.pos.z = vtheta;                                            // dtheta_dtau
     dY.vel.x = 2.0 * c.E * r * P - (r - M) * K;                   // dvr_dtau
 
-    if (abs(sin_t) > 1e-5) {
-        dY.pos.w = (a * P) / delta - (a * c.E - c.Lz / sin2);                         // dphi_dtau
-        dY.vel.y = cos_t * sin_t * ((c.Lz * c.Lz) / (sin2 * sin2) - a * a * c.E * c.E); // dvtheta_dtau
-    } else {
-        dY.pos.w = (a * P) / delta - a * c.E;
-        dY.vel.y = -cos_t * sin_t * a * a * c.E * c.E;
-    }
+    // Smooth pole protection (prevents Lz^2 / sin^4(theta) explosion near theta = 0 or PI)
+    // A.3, Avoiding the Coordinate Singularity at the Poles
+    float safe_sin2 = max(sin2, 1e-4);
+    dY.pos.w = (a * P) / delta - (a * c.E - c.Lz / safe_sin2);
+    dY.vel.y = cos_t * sin_t * ((c.Lz * c.Lz) / (safe_sin2 * safe_sin2) - a * a * c.E * c.E);
+
 
     return dY;
 }
@@ -151,18 +166,19 @@ vec3 trace_ray(State Y0, ConstantsOfMotion c) {
     float r_disk_out = 13.5 * u_M;
     
     // Dynamic escape radius: no need to integrate far beyond the camera or disk
-    float r_escape = max(22.0 * u_M, u_cam_r0 * 1.25);
+    float r_escape = max(22.0 * u_M, u_cam_r0 * 1.2);
 
     float h = u_highRes ? 0.008 : 0.015;
     int max_steps = u_highRes ? 2500 : 1200;
 
     for (int i = 0; i < max_steps; i++) {
+		float prev_phi = Y.pos.w;
         float prev_r = Y.pos.y;
         float prev_theta = Y.pos.z;
 
         // 1. Adaptive step: keep fine steps across the entire accretion disk, boost only after r_disk_out
-        float dist_factor = max((prev_r - r_horizon) / 10.0, 0.06);
-        float pole_factor = max(sin(prev_theta), 0.22);
+        float dist_factor = max((prev_r - r_horizon) / 10.0, 0.05);
+        float pole_factor = max(abs(sin(prev_theta)), 0.08);
         float escape_boost = (Y.vel.x > 0.0 && prev_r > r_disk_out) ? 2.5 : 1.0;
         
         float step = h * dist_factor * pole_factor * escape_boost;
@@ -202,30 +218,83 @@ vec3 trace_ray(State Y0, ConstantsOfMotion c) {
                 float t_cross = d1 / (d1 + d2 + 1e-7);
                 float r_cross = prev_r + t_cross * (r - prev_r);
 
-                if (r_disk_in <= r_cross && r_cross <= r_disk_out) {
-                    // Smooth fade-in at inner edge and smooth fade-out at outer edge
+                                if (r_disk_in <= r_cross && r_cross <= r_disk_out) {
+                    // Interpolate azimuthal angle phi at crossing for swirling gas structure
+                    float phi_cross = Y.pos.w - u_time * 0.15;
+
+                    // 1. Relativistic Keplerian angular velocity in Kerr metric (prograde)
+                    float sqrtM = sqrt(u_M);
+                    float Omega = sqrtM / (pow(r_cross, 1.5) + u_a * sqrtM);
+
+                    // 2. Time dilation factor u^t for equatorial circular orbit
+                    float inv_ut2 = 1.0 - (2.0 * u_M) / r_cross 
+                                  + (4.0 * u_a * u_M * Omega) / r_cross 
+                                  - (r_cross * r_cross + u_a * u_a + (2.0 * u_a * u_a * u_M) / r_cross) * Omega * Omega;
+                    float ut = inversesqrt(max(inv_ut2, 1e-4));
+
+                    // 3. Doppler & gravitational redshift factor g = E_obs / E_em
+                    float g = 1.0 / (ut * (1.0 - Omega * (c.Lz / max(c.E, 1e-5))));
+                    g = clamp(g, 0.35, 2.2);
+
+                    // Relativistic beaming intensity boost (g^3)
+                    float beaming = pow(g, 3.0);
+
+                    // Smooth inner/outer edges + swirling spiral rings
                     float inner_fade = smoothstep(r_disk_in, r_disk_in + 0.5 * u_M, r_cross);
-                    float outer_fade = 1.0 - smoothstep(r_disk_out - 0.5 * u_M, r_disk_out, r_cross);
+                    float outer_fade = 1.0 - smoothstep(r_disk_out - 1.5 * u_M, r_disk_out, r_cross);
                     float edge_mask = inner_fade * outer_fade;
 
-                    float rings = 0.6 + 0.4 * sin(r_cross * 3.5) * cos(r_cross * 1.2);
+                    float rings = 0.65 + 0.35 * sin(r_cross * 3.5 + sin(phi_cross * 2.0) * 1.5);
                     float radial_grad = 1.0 - (r_cross - r_disk_in) / (r_disk_out - r_disk_in);
-                    float intensity = radial_grad * rings * edge_mask;
+                    float baseIntensity = radial_grad * rings * edge_mask * beaming;
 
-                    vec3 diskColor = vec3(1.0, 0.4 + 0.6 * intensity, 0.1 * intensity) * edge_mask;
-                    
-                    // Blend smoothly with the background sky at the outer rim
-                    vec3 skyBg = vec3(0.05, 0.05, 0.15);
+                    // 4. Color temperature shift (blueshift -> white/cyan, redshift -> deep red/orange)
+                    vec3 hotBlue  = vec3(0.75, 0.88, 1.0);
+                    vec3 warmGold = vec3(1.0,  0.55, 0.15);
+                    vec3 coolRed  = vec3(0.65, 0.12, 0.02);
+
+                    vec3 baseColor = (g > 1.0) 
+                        ? mix(warmGold, hotBlue, clamp((g - 1.0) * 1.2, 0.0, 1.0))
+                        : mix(coolRed, warmGold, clamp((g - 0.4) / 0.6, 0.0, 1.0));
+
+                    vec3 diskColor = baseColor * baseIntensity * 1.4;
+
+                    // Blend smoothly with background sky at outer rim
+                    vec3 skyBg = sampleSkyFromDir(vec3(sin(theta)*cos(Y.pos.w), sin(theta)*sin(Y.pos.w), cos(theta)));
                     return mix(skyBg, diskColor, edge_mask);
                 }
+
             }
         }
 
         // 4. Escape to infinity (Celestial sphere)
+        //if (r > r_escape) {
+        //    float phi = Y.pos.w;
+        //    float grid = mod(floor(theta * 10.0) + floor(phi * 10.0), 2.0);
+        //    return (abs(grid) < 0.5) ? vec3(0.05, 0.05, 0.15) : vec3(0.1, 0.1, 0.25);
+        //}
         if (r > r_escape) {
             float phi = Y.pos.w;
-            float grid = mod(floor(theta * 10.0) + floor(phi * 10.0), 2.0);
-            return (abs(grid) < 0.5) ? vec3(0.05, 0.05, 0.15) : vec3(0.1, 0.1, 0.25);
+            float sin_t = sin(theta);
+            float cos_t = cos(theta);
+            float sin_p = sin(phi);
+            float cos_p = cos(phi);
+
+            // Compute instantaneous velocities (dr/dtau, dtheta/dtau, dphi/dtau)
+            float vr = Y.vel.x;
+            float vtheta = Y.vel.y;
+            float delta = Delta(r, u_a, u_M);
+            float P = c.E * (r * r + u_a * u_a) - u_a * c.Lz;
+            float safe_sin2 = max(sin_t * sin_t, 1e-4);
+            float vphi = (u_a * P) / delta - (u_a * c.E - c.Lz / safe_sin2);
+
+            // Convert spherical velocity to 3D Cartesian asymptotic ray direction
+            vec3 e_r     = vec3(sin_t * cos_p, sin_t * sin_p, cos_t);
+            vec3 e_theta = vec3(cos_t * cos_p, cos_t * sin_p, -sin_t);
+            vec3 e_phi   = vec3(-sin_p, cos_p, 0.0);
+
+            vec3 rayDir = vr * e_r + (r * vtheta) * e_theta + (r * sin_t * vphi) * e_phi;
+            return sampleSkyFromDir(rayDir);
         }
     }
 

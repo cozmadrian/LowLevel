@@ -36,7 +36,7 @@ public:
     float fov;
     float d;
 
-    KerrCam(float startR = 20.0f, float startThetaDeg = 82.0f, float fovVal = 0.9f, float dVal = 1.0f)
+    KerrCam(float startR = 20.0f, float startThetaDeg = 82.0f, float fovVal = 0.71f, float dVal = 1.0f)
         : r0(startR), phi0(0.0f), yaw(0.0f), pitch(0.0f), fov(fovVal), d(dVal) {
         theta0 = startThetaDeg * (3.14159265f / 180.0f);
     }
