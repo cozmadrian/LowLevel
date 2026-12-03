@@ -1,4 +1,8 @@
-#version 330 core
+#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+
 out vec4 FragColor;
 
 // Screen & Render Uniforms (sent from main.cc)
@@ -44,7 +48,7 @@ vec3 sampleSkyFromDir(vec3 dir) {
     float v = clamp(theta / PI, 0.001, 0.999);
     
     vec3 sky = textureLod(u_skyTex, vec2(u, v), 0.0).rgb;
-    return pow(sky, vec3(0.55)) * 1.3;
+    return pow(max(sky, vec3(1e-6)), vec3(0.55)) * 1.3;
 }
 
 // 6D State Vector packed into native GPU vector types

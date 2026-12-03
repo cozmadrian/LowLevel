@@ -1,7 +1,23 @@
+#ifdef __ANDROID__
+#include <EGL/egl.h>
+#include <GLES3/gl3.h>
+#include <android/asset_manager.h>
+#include <android/log.h>
+#include <android_native_app_glue.h>
+#include <ctime>
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "BlackHole", __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "BlackHole", __VA_ARGS__)
+#else
 #include <glad/glad.h>
 #include <GLFW/glfw3.h>
-#include <iostream>
+#endif
+
 #include <algorithm>
+#include <cmath>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <vector>
 
 #include "Shaders.h"
 #include "ScreenQuad.h"
@@ -12,7 +28,6 @@
 
 using namespace std;
 
-// Global flags and simulation state
 // Global flags and simulation state
 bool isHighRes = false;
 bool reloadShaderRequested = false;
@@ -27,24 +42,527 @@ float M = 1.5f;
 float a = 0.6f;
 KerrCam camera(20.0f, 82.0f);
 
+double getAppTimeSeconds() {
+#ifdef __ANDROID__
+    static double startSeconds = -1.0;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    double now = static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
+    if (startSeconds < 0.0) {
+        startSeconds = now;
+    }
+    return now - startSeconds;
+#else
+    return glfwGetTime();
+#endif
+}
+
 // Temporarily switch to Low Res during movement or window resizing
 void triggerInteractivePreview() {
-	currentTile = 0;
+    currentTile = 0;
     if (isHighRes) {
         wasHighResBeforeInteraction = true;
         isHighRes = false;
     }
-    lastInteractionTime = glfwGetTime();
+    lastInteractionTime = getAppTimeSeconds();
 }
 
-// Mouse state variables (add at top of main.cc)
+static unsigned char* loadImageAsset(const char* path, int* width, int* height, int* channels) {
+#ifdef __ANDROID__
+    if (g_androidAssetManager != nullptr) {
+        AAsset* asset = AAssetManager_open(g_androidAssetManager, path, AASSET_MODE_BUFFER);
+        if (!asset) {
+            LOGE("Failed to open image asset: %s", path);
+            return nullptr;
+        }
+        off_t len = AAsset_getLength(asset);
+        std::vector<unsigned char> buffer(static_cast<size_t>(len));
+        if (len > 0) {
+            AAsset_read(asset, buffer.data(), static_cast<size_t>(len));
+        }
+        AAsset_close(asset);
+        return stbi_load_from_memory(buffer.data(), static_cast<int>(len), width, height, channels, 4);
+    }
+    return nullptr;
+#else
+    return stbi_load(path, width, height, channels, 4);
+#endif
+}
+
+struct BlackHoleRenderer {
+    Shader blackHoleShader;
+    ScreenQuad screenQuad;
+    unsigned int skyTexture = 0;
+    unsigned int fbo = 0;
+    unsigned int lowResTexture = 0;
+    unsigned int highResFbo = 0;
+    unsigned int highResTexture = 0;
+    int lowWidth = 120;
+    int lowHeight = 220;
+    int highWidth = 800;
+    int highHeight = 800;
+
+    BlackHoleRenderer()
+        : blackHoleShader("shaders/vertex.glsl", "shaders/blackhole.glsl") {
+        glGenTextures(1, &skyTexture);
+        glBindTexture(GL_TEXTURE_2D, skyTexture);
+
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+
+        int skyWidth = 0, skyHeight = 0, nrChannels = 0;
+        unsigned char* data = loadImageAsset("assets/hiptyc_2020_4k_print.jpg", &skyWidth, &skyHeight, &nrChannels);
+        if (data) {
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, skyWidth, skyHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
+            glGenerateMipmap(GL_TEXTURE_2D);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+#ifdef __ANDROID__
+            LOGI("Loaded NASA 4K sky texture (RGBA): %dx%d", skyWidth, skyHeight);
+#else
+            cout << "Loaded NASA 4K sky texture (RGBA): " << skyWidth << "x" << skyHeight << endl;
+#endif
+        } else {
+#ifdef __ANDROID__
+            LOGE("ERROR: Failed to load sky texture!");
+#else
+            cout << "ERROR: Failed to load sky texture!" << endl;
+#endif
+        }
+        stbi_image_free(data);
+
+        // Offscreen Framebuffer Object (FBO) for fast low-resolution preview
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glGenTextures(1, &lowResTexture);
+        glBindTexture(GL_TEXTURE_2D, lowResTexture);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, lowWidth, lowHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, lowResTexture, 0);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+        // Persistent FBO for progressive High-Res rendering
+        glGenFramebuffers(1, &highResFbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, highResFbo);
+        glGenTextures(1, &highResTexture);
+        glBindTexture(GL_TEXTURE_2D, highResTexture);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, highWidth, highHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, highResTexture, 0);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+
+    ~BlackHoleRenderer() {
+        if (fbo) glDeleteFramebuffers(1, &fbo);
+        if (lowResTexture) glDeleteTextures(1, &lowResTexture);
+        if (highResFbo) glDeleteFramebuffers(1, &highResFbo);
+        if (highResTexture) glDeleteTextures(1, &highResTexture);
+        if (skyTexture) glDeleteTextures(1, &skyTexture);
+        if (blackHoleShader.ID) glDeleteProgram(blackHoleShader.ID);
+    }
+
+    void render(int winWidth, int winHeight, double currentTime) {
+        if (winWidth <= 0 || winHeight <= 0) return;
+
+        // Automatically restore High Res 0.3s after user stops moving or resizing
+        if (wasHighResBeforeInteraction && (currentTime - lastInteractionTime) > 0.3) {
+            isHighRes = true;
+            wasHighResBeforeInteraction = false;
+        }
+
+        if (reloadShaderRequested) {
+            if (blackHoleShader.ID) glDeleteProgram(blackHoleShader.ID);
+            blackHoleShader = Shader("shaders/vertex.glsl", "shaders/blackhole.glsl");
+            reloadShaderRequested = false;
+        }
+
+        float aspect = static_cast<float>(winWidth) / static_cast<float>(winHeight);
+
+        blackHoleShader.use();
+        blackHoleShader.setFloat("u_time", static_cast<float>(currentTime));
+        blackHoleShader.setFloat("u_aspect", aspect);
+        blackHoleShader.setBool("u_highRes", isHighRes);
+        blackHoleShader.setFloat("u_M", M);
+        blackHoleShader.setFloat("u_a", a);
+
+        camera.uploadUniforms(blackHoleShader, a, M);
+
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, skyTexture);
+        glUniform1i(glGetUniformLocation(blackHoleShader.ID, "u_skyTex"), 0);
+
+        if (isHighRes) {
+            if (winWidth != highWidth || winHeight != highHeight) {
+                highWidth = winWidth;
+                highHeight = winHeight;
+                glBindTexture(GL_TEXTURE_2D, highResTexture);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, highWidth, highHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+                currentTile = 0;
+            }
+
+            glBindFramebuffer(GL_FRAMEBUFFER, highResFbo);
+            glViewport(0, 0, highWidth, highHeight);
+            blackHoleShader.setVec2("u_resolution", static_cast<float>(highWidth), static_cast<float>(highHeight));
+
+            if (currentTile < TOTAL_TILES) {
+                int sliceHeight = (highHeight + TOTAL_TILES - 1) / TOTAL_TILES;
+                int yStart = currentTile * sliceHeight;
+                int actualHeight = min(sliceHeight, highHeight - yStart);
+
+                if (actualHeight > 0) {
+                    glEnable(GL_SCISSOR_TEST);
+                    glScissor(0, yStart, highWidth, actualHeight);
+                    screenQuad.draw();
+                    glDisable(GL_SCISSOR_TEST);
+                }
+                currentTile++;
+            }
+
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, highResFbo);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+            glBlitFramebuffer(0, 0, highWidth, highHeight,
+                              0, 0, winWidth, winHeight,
+                              GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        } else {
+            int targetLowWidth = max(1, static_cast<int>(lowHeight * aspect));
+            if (targetLowWidth != lowWidth) {
+                lowWidth = targetLowWidth;
+                glBindTexture(GL_TEXTURE_2D, lowResTexture);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, lowWidth, lowHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            }
+
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            glViewport(0, 0, lowWidth, lowHeight);
+            blackHoleShader.setVec2("u_resolution", static_cast<float>(lowWidth), static_cast<float>(lowHeight));
+            screenQuad.draw();
+
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+            glBlitFramebuffer(0, 0, lowWidth, lowHeight,
+                              0, 0, winWidth, winHeight,
+                              GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        }
+    }
+};
+
+#ifdef __ANDROID__
+
+struct AndroidEngine {
+    struct android_app* app = nullptr;
+    EGLDisplay display = EGL_NO_DISPLAY;
+    EGLSurface surface = EGL_NO_SURFACE;
+    EGLContext context = EGL_NO_CONTEXT;
+    int width = 0;
+    int height = 0;
+    bool animating = false;
+    std::unique_ptr<BlackHoleRenderer> renderer;
+
+    // Touch gesture state
+    bool trackingSingle = false;
+    bool trackingPinch = false;
+    float lastTouchX = 0.0f;
+    float lastTouchY = 0.0f;
+    float lastPinchDist = 0.0f;
+    float lastMidX = 0.0f;
+    float lastMidY = 0.0f;
+    double lastTapTime = -1.0;
+    float lastTapX = 0.0f;
+    float lastTapY = 0.0f;
+};
+
+static int initDisplay(AndroidEngine* engine) {
+    const EGLint attribs[] = {
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+        EGL_RED_SIZE, 8,
+        EGL_GREEN_SIZE, 8,
+        EGL_BLUE_SIZE, 8,
+        EGL_ALPHA_SIZE, 8,
+        EGL_NONE
+    };
+
+    EGLDisplay display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    if (display == EGL_NO_DISPLAY) {
+        LOGE("eglGetDisplay failed");
+        return -1;
+    }
+    if (!eglInitialize(display, nullptr, nullptr)) {
+        LOGE("eglInitialize failed");
+        return -1;
+    }
+
+    EGLConfig config;
+    EGLint numConfigs = 0;
+    if (!eglChooseConfig(display, attribs, &config, 1, &numConfigs) || numConfigs == 0) {
+        LOGE("eglChooseConfig failed");
+        return -1;
+    }
+
+    EGLSurface surface = eglCreateWindowSurface(display, config, engine->app->window, nullptr);
+    if (surface == EGL_NO_SURFACE) {
+        LOGE("eglCreateWindowSurface failed");
+        return -1;
+    }
+
+    const EGLint ctxAttribs[] = {
+        EGL_CONTEXT_CLIENT_VERSION, 3,
+        EGL_NONE
+    };
+    EGLContext context = eglCreateContext(display, config, EGL_NO_CONTEXT, ctxAttribs);
+    if (context == EGL_NO_CONTEXT) {
+        LOGE("eglCreateContext failed");
+        eglDestroySurface(display, surface);
+        return -1;
+    }
+
+    if (!eglMakeCurrent(display, surface, surface, context)) {
+        LOGE("eglMakeCurrent failed");
+        eglDestroyContext(display, context);
+        eglDestroySurface(display, surface);
+        return -1;
+    }
+
+    eglQuerySurface(display, surface, EGL_WIDTH, &engine->width);
+    eglQuerySurface(display, surface, EGL_HEIGHT, &engine->height);
+
+    engine->display = display;
+    engine->surface = surface;
+    engine->context = context;
+    engine->renderer = std::make_unique<BlackHoleRenderer>();
+    engine->animating = true;
+
+    LOGI("EGL initialized (%dx%d)", engine->width, engine->height);
+    return 0;
+}
+
+static void termDisplay(AndroidEngine* engine) {
+    engine->animating = false;
+    if (engine->display != EGL_NO_DISPLAY) {
+        if (engine->context != EGL_NO_CONTEXT && engine->surface != EGL_NO_SURFACE) {
+            eglMakeCurrent(engine->display, engine->surface, engine->surface, engine->context);
+        }
+        engine->renderer.reset();
+        eglMakeCurrent(engine->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (engine->context != EGL_NO_CONTEXT) {
+            eglDestroyContext(engine->display, engine->context);
+        }
+        if (engine->surface != EGL_NO_SURFACE) {
+            eglDestroySurface(engine->display, engine->surface);
+        }
+        eglTerminate(engine->display);
+    }
+    engine->display = EGL_NO_DISPLAY;
+    engine->surface = EGL_NO_SURFACE;
+    engine->context = EGL_NO_CONTEXT;
+}
+
+static void handleAppCmd(struct android_app* app, int32_t cmd) {
+    auto* engine = static_cast<AndroidEngine*>(app->userData);
+    switch (cmd) {
+        case APP_CMD_INIT_WINDOW:
+            if (engine->app->window != nullptr) {
+                initDisplay(engine);
+            }
+            break;
+        case APP_CMD_TERM_WINDOW:
+            termDisplay(engine);
+            break;
+        case APP_CMD_GAINED_FOCUS:
+            if (engine->display != EGL_NO_DISPLAY && engine->surface != EGL_NO_SURFACE) {
+                engine->animating = true;
+            }
+            break;
+        case APP_CMD_LOST_FOCUS:
+            engine->animating = false;
+            break;
+        case APP_CMD_WINDOW_RESIZED:
+            if (engine->display != EGL_NO_DISPLAY && engine->surface != EGL_NO_SURFACE) {
+                eglQuerySurface(engine->display, engine->surface, EGL_WIDTH, &engine->width);
+                eglQuerySurface(engine->display, engine->surface, EGL_HEIGHT, &engine->height);
+                glViewport(0, 0, engine->width, engine->height);
+                triggerInteractivePreview();
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+static int32_t handleAndroidInput(struct android_app* app, AInputEvent* event) {
+    auto* engine = static_cast<AndroidEngine*>(app->userData);
+    int32_t eventType = AInputEvent_getType(event);
+
+    if (eventType == AINPUT_EVENT_TYPE_MOTION) {
+        int32_t action = AMotionEvent_getAction(event);
+        int32_t actionMasked = action & AMOTION_EVENT_ACTION_MASK;
+        size_t pointerCount = AMotionEvent_getPointerCount(event);
+
+        if (actionMasked == AMOTION_EVENT_ACTION_DOWN) {
+            float x = AMotionEvent_getX(event, 0);
+            float y = AMotionEvent_getY(event, 0);
+            double now = getAppTimeSeconds();
+            float tapDx = x - engine->lastTapX;
+            float tapDy = y - engine->lastTapY;
+            if (engine->lastTapTime > 0.0 && (now - engine->lastTapTime) < 0.30 &&
+                (tapDx * tapDx + tapDy * tapDy) < 3600.0f) {
+                isHighRes = !isHighRes;
+                wasHighResBeforeInteraction = false;
+                currentTile = 0;
+                engine->lastTapTime = -1.0;
+                LOGI("Mode: %s", isHighRes ? "HIGH RES" : "LOW RES");
+            } else {
+                engine->lastTapTime = now;
+                engine->lastTapX = x;
+                engine->lastTapY = y;
+            }
+            engine->lastTouchX = x;
+            engine->lastTouchY = y;
+            engine->trackingSingle = true;
+            engine->trackingPinch = false;
+            return 1;
+        }
+
+        if (actionMasked == AMOTION_EVENT_ACTION_POINTER_DOWN && pointerCount >= 2) {
+            float x0 = AMotionEvent_getX(event, 0);
+            float y0 = AMotionEvent_getY(event, 0);
+            float x1 = AMotionEvent_getX(event, 1);
+            float y1 = AMotionEvent_getY(event, 1);
+            engine->lastPinchDist = std::hypot(x1 - x0, y1 - y0);
+            engine->lastMidX = 0.5f * (x0 + x1);
+            engine->lastMidY = 0.5f * (y0 + y1);
+            engine->trackingPinch = true;
+            engine->trackingSingle = false;
+            return 1;
+        }
+
+        if (actionMasked == AMOTION_EVENT_ACTION_MOVE) {
+            if (pointerCount >= 2) {
+                float x0 = AMotionEvent_getX(event, 0);
+                float y0 = AMotionEvent_getY(event, 0);
+                float x1 = AMotionEvent_getX(event, 1);
+                float y1 = AMotionEvent_getY(event, 1);
+                float dist = std::hypot(x1 - x0, y1 - y0);
+                float midX = 0.5f * (x0 + x1);
+                float midY = 0.5f * (y0 + y1);
+
+                if (engine->trackingPinch) {
+                    float distDelta = dist - engine->lastPinchDist;
+                    camera.fov = std::clamp(camera.fov - distDelta * 0.0015f, 0.15f, 1.5f);
+
+                    float midDx = midX - engine->lastMidX;
+                    float midDy = midY - engine->lastMidY;
+                    if (std::fabs(midDx) > 0.1f || std::fabs(midDy) > 0.1f) {
+                        camera.move3D(midDy * 0.02f, -midDx * 0.02f, 0.0f, 1.0f);
+                    }
+                    triggerInteractivePreview();
+                }
+
+                engine->lastPinchDist = dist;
+                engine->lastMidX = midX;
+                engine->lastMidY = midY;
+                engine->trackingPinch = true;
+                engine->trackingSingle = false;
+                return 1;
+            } else if (pointerCount == 1) {
+                float x = AMotionEvent_getX(event, 0);
+                float y = AMotionEvent_getY(event, 0);
+                if (engine->trackingSingle) {
+                    float dx = x - engine->lastTouchX;
+                    float dy = engine->lastTouchY - y;
+                    camera.processMouse(dx, dy, 0.004f);
+                    triggerInteractivePreview();
+                }
+                engine->lastTouchX = x;
+                engine->lastTouchY = y;
+                engine->trackingSingle = true;
+                engine->trackingPinch = false;
+                return 1;
+            }
+        }
+
+        if (actionMasked == AMOTION_EVENT_ACTION_POINTER_UP) {
+            engine->trackingPinch = false;
+            engine->trackingSingle = false;
+            return 1;
+        }
+
+        if (actionMasked == AMOTION_EVENT_ACTION_UP || actionMasked == AMOTION_EVENT_ACTION_CANCEL) {
+            engine->trackingSingle = false;
+            engine->trackingPinch = false;
+            return 1;
+        }
+    } else if (eventType == AINPUT_EVENT_TYPE_KEY) {
+        int32_t keyCode = AKeyEvent_getKeyCode(event);
+        int32_t keyAction = AKeyEvent_getAction(event);
+        if (keyAction == AKEY_EVENT_ACTION_DOWN) {
+            if (keyCode == AKEYCODE_VOLUME_UP) {
+                a = min(0.998f, a + 0.04f);
+                triggerInteractivePreview();
+                return 1;
+            }
+            if (keyCode == AKEYCODE_VOLUME_DOWN) {
+                a = max(0.0f, a - 0.04f);
+                triggerInteractivePreview();
+                return 1;
+            }
+        }
+    }
+
+    return 0;
+}
+
+void android_main(struct android_app* app) {
+    AndroidEngine engine;
+    engine.app = app;
+    g_androidAssetManager = app->activity->assetManager;
+
+    app->userData = &engine;
+    app->onAppCmd = handleAppCmd;
+    app->onInputEvent = handleAndroidInput;
+
+    while (!app->destroyRequested) {
+        int events = 0;
+        struct android_poll_source* source = nullptr;
+        int timeoutMs = engine.animating ? 0 : -1;
+
+        while (ALooper_pollOnce(timeoutMs, nullptr, &events, reinterpret_cast<void**>(&source)) >= 0) {
+            if (source != nullptr) {
+                source->process(app, source);
+            }
+            if (app->destroyRequested) {
+                termDisplay(&engine);
+                return;
+            }
+            timeoutMs = 0;
+        }
+
+        if (engine.animating && engine.display != EGL_NO_DISPLAY && engine.surface != EGL_NO_SURFACE && engine.renderer) {
+            eglQuerySurface(engine.display, engine.surface, EGL_WIDTH, &engine.width);
+            eglQuerySurface(engine.display, engine.surface, EGL_HEIGHT, &engine.height);
+            engine.renderer->render(engine.width, engine.height, getAppTimeSeconds());
+            eglSwapBuffers(engine.display, engine.surface);
+        }
+    }
+
+    termDisplay(&engine);
+}
+
+#else
+
+// Mouse state variables
 bool mouseCaptured = false;
 double lastMouseX = 400.0, lastMouseY = 400.0;
 bool firstMouse = true;
 double lastFrameTime = 0.0;
 
-// Mouse click callback: Right-click or Left-click toggles free mouse look
+// Mouse click callback: Left-click toggles free mouse look
 void mouse_button_callback(GLFWwindow* window, int button, int action, int mods) {
+    (void)mods;
     if (button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_PRESS) {
         mouseCaptured = !mouseCaptured;
         firstMouse = true;
@@ -54,6 +572,7 @@ void mouse_button_callback(GLFWwindow* window, int button, int action, int mods)
 
 // Mouse movement callback: rotates camera yaw & pitch
 void cursor_pos_callback(GLFWwindow* window, double xpos, double ypos) {
+    (void)window;
     if (!mouseCaptured) return;
 
     if (firstMouse) {
@@ -62,8 +581,8 @@ void cursor_pos_callback(GLFWwindow* window, double xpos, double ypos) {
         firstMouse = false;
     }
 
-    float xoffset = (float)(xpos - lastMouseX);
-    float yoffset = (float)(lastMouseY - ypos); // Reversed since y-coordinates go bottom-to-top
+    float xoffset = static_cast<float>(xpos - lastMouseX);
+    float yoffset = static_cast<float>(lastMouseY - ypos);
     lastMouseX = xpos;
     lastMouseY = ypos;
 
@@ -73,8 +592,9 @@ void cursor_pos_callback(GLFWwindow* window, double xpos, double ypos) {
 
 // Two-finger trackpad scroll / mouse wheel: smooth telephoto zoom (FOV)
 void scroll_callback(GLFWwindow* window, double xoffset, double yoffset) {
-    (void)window; (void)xoffset;
-    camera.fov = std::clamp(camera.fov - (float)yoffset * 0.03f, 0.15f, 1.5f);
+    (void)window;
+    (void)xoffset;
+    camera.fov = std::clamp(camera.fov - static_cast<float>(yoffset) * 0.03f, 0.15f, 1.5f);
     triggerInteractivePreview();
 }
 
@@ -97,13 +617,15 @@ void processContinuousMovement(GLFWwindow* window, float deltaTime) {
 }
 
 void key_callback(GLFWwindow* window, int key, int scancode, int action, int mods) {
+    (void)scancode;
+    (void)mods;
     if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS)
         glfwSetWindowShouldClose(window, GLFW_TRUE);
-        
+
     if (key == GLFW_KEY_H && action == GLFW_PRESS) {
         isHighRes = !isHighRes;
         wasHighResBeforeInteraction = false;
-        currentTile = 0; // Reset progressive tile counter when toggling High Res
+        currentTile = 0;
         cout << "Mode: " << (isHighRes ? "HIGH RES" : "LOW RES") << endl;
     }
 
@@ -112,19 +634,16 @@ void key_callback(GLFWwindow* window, int key, int scancode, int action, int mod
         cout << "Reloading shaders from disk..." << endl;
     }
 
-    // Adjust camera inclination (theta0 in radians) or black hole spin (a)
     if (action == GLFW_PRESS || action == GLFW_REPEAT) {
         bool moved = false;
         if (key == GLFW_KEY_UP)    { camera.theta0 = max(0.05f, camera.theta0 - 0.03f); moved = true; }
         if (key == GLFW_KEY_DOWN)  { camera.theta0 = min(3.09f, camera.theta0 + 0.03f); moved = true; }
         if (key == GLFW_KEY_RIGHT) { a = min(0.998f, a + 0.02f); moved = true; }
         if (key == GLFW_KEY_LEFT)  { a = max(0.0f, a - 0.02f); moved = true; }
-		
-	// Inside key_callback, right after updating 'a':
-	char titleBuffer[128];
-	snprintf(titleBuffer, sizeof(titleBuffer), "Kerr Black-Hole | a = %.3f | r0 = %.1f", a, camera.r0);
-	glfwSetWindowTitle(window, titleBuffer);
 
+        char titleBuffer[128];
+        snprintf(titleBuffer, sizeof(titleBuffer), "Kerr Black-Hole | a = %.3f | r0 = %.1f", a, camera.r0);
+        glfwSetWindowTitle(window, titleBuffer);
 
         if (moved) {
             triggerInteractivePreview();
@@ -132,14 +651,13 @@ void key_callback(GLFWwindow* window, int key, int scancode, int action, int mod
     }
 }
 
-// Automatically triggered when the OS window is resized
 void framebuffer_size_callback(GLFWwindow* window, int width, int height) {
+    (void)window;
     if (width > 0 && height > 0) {
         glViewport(0, 0, width, height);
     }
     triggerInteractivePreview();
 }
-
 
 int main() {
     glfwInit();
@@ -151,203 +669,52 @@ int main() {
 #endif
 
     std::string title = "Kerr Black-Hole Simulation | a = " + std::to_string(a);
-	GLFWwindow* window = glfwCreateWindow(1920, 1080, title.c_str(), NULL, NULL);
+    GLFWwindow* window = glfwCreateWindow(1920, 1080, title.c_str(), NULL, NULL);
 
     if (!window) {
         glfwTerminate();
         return -1;
     }
-    
-    // usr inputs
+
     glfwMakeContextCurrent(window);
     glfwSetKeyCallback(window, key_callback);
     glfwSetMouseButtonCallback(window, mouse_button_callback);
-	glfwSetCursorPosCallback(window, cursor_pos_callback);
-	glfwSetScrollCallback(window, scroll_callback);
-	glfwSetFramebufferSizeCallback(window, framebuffer_size_callback);
-	
+    glfwSetCursorPosCallback(window, cursor_pos_callback);
+    glfwSetScrollCallback(window, scroll_callback);
+    glfwSetFramebufferSizeCallback(window, framebuffer_size_callback);
+
     if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress)) {
         cout << "Failed to initialize GLAD" << endl;
         return -1;
     }
 
-    // Load your specific shader filenames
-    Shader blackHoleShader("shaders/vertex.glsl", "shaders/blackhole.glsl");
-    ScreenQuad screenQuad;
-	
-	// Skymap texture
-	unsigned int skyTexture;
-    glGenTextures(1, &skyTexture);
-    glBindTexture(GL_TEXTURE_2D, skyTexture);
+    {
+        BlackHoleRenderer renderer;
 
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        while (!glfwWindowShouldClose(window)) {
+            double currentTime = getAppTimeSeconds();
+            float deltaTime = static_cast<float>(currentTime - lastFrameTime);
+            lastFrameTime = currentTime;
+            processContinuousMovement(window, deltaTime);
 
-    int skyWidth, skyHeight, nrChannels;
-    unsigned char* data = stbi_load("assets/hiptyc_2020_4k_print.jpg", &skyWidth, &skyHeight, &nrChannels, 4);
-    if (data) {
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, skyWidth, skyHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
-        glGenerateMipmap(GL_TEXTURE_2D);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        cout << "Loaded NASA 4K sky texture (RGBA): " << skyWidth << "x" << skyHeight << endl;
-    } else {
-        cout << "ERROR: Failed to load sky texture!" << endl;
-    }
-    stbi_image_free(data);
+            int winWidth, winHeight;
+            glfwGetFramebufferSize(window, &winWidth, &winHeight);
 
-    
-    // Offscreen Framebuffer Object (FBO) for fast low-resolution preview
-    int lowHeight = 220;
-    int lowWidth = 120;
+            if (winWidth <= 0 || winHeight <= 0) {
+                glfwPollEvents();
+                continue;
+            }
 
-    unsigned int fbo, lowResTexture;
-    glGenFramebuffers(1, &fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            renderer.render(winWidth, winHeight, currentTime);
 
-    glGenTextures(1, &lowResTexture);
-    glBindTexture(GL_TEXTURE_2D, lowResTexture);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, lowWidth, lowHeight, 0, GL_RGB, GL_UNSIGNED_BYTE, NULL);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, lowResTexture, 0);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-
-	// Persistent FBO for progressive High-Res rendering
-    unsigned int highResFbo, highResTexture;
-    int highWidth = 800, highHeight = 800;
-    glGenFramebuffers(1, &highResFbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, highResFbo);
-
-    glGenTextures(1, &highResTexture);
-    glBindTexture(GL_TEXTURE_2D, highResTexture);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, highWidth, highHeight, 0, GL_RGB, GL_UNSIGNED_BYTE, NULL);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, highResTexture, 0);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-
-
-    // Main render loop
-    while (!glfwWindowShouldClose(window)) {
-		
-		double currentTime = glfwGetTime();
-		float deltaTime = (float)(currentTime - lastFrameTime);
-		lastFrameTime = currentTime;
-		processContinuousMovement(window, deltaTime);
-
-		int winWidth, winHeight;
-		glfwGetFramebufferSize(window, &winWidth, &winHeight);
-
-		// Skip rendering when window is minimized or 0x0 (prevents black screen)
-		if (winWidth <= 0 || winHeight <= 0) {
-			glfwPollEvents();
-			continue;
-		}
-
-		// Automatically restore High Res 0.3s after user stops moving or resizing
-		if (wasHighResBeforeInteraction && (currentTime - lastInteractionTime) > 0.3) {
-			isHighRes = true;
-			wasHighResBeforeInteraction = false;
-		}
-
-        if (reloadShaderRequested) {
-            glDeleteProgram(blackHoleShader.ID);
-            blackHoleShader = Shader("shaders/vertex.glsl", "shaders/blackhole.glsl");
-            reloadShaderRequested = false;
+            glfwSwapBuffers(window);
+            glfwPollEvents();
         }
-        
-        float aspect = (winHeight > 0) ? (float)winWidth / (float)winHeight : 1.0f;
-
-        // Bind shader and update uniforms
-        blackHoleShader.use();
-        blackHoleShader.setFloat("u_time", (float)currentTime);
-        blackHoleShader.setFloat("u_aspect", aspect);
-        blackHoleShader.setBool("u_highRes", isHighRes);
-        blackHoleShader.setFloat("u_M", M);
-        blackHoleShader.setFloat("u_a", a);
-
-        // Precompute and upload camera metric constants
-        camera.uploadUniforms(blackHoleShader, a, M);
-		
-		// uploading the sky texture
-		glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, skyTexture);
-        glUniform1i(glGetUniformLocation(blackHoleShader.ID, "u_skyTex"), 0);
-        
-        // rendering as a function of the resolution
-        if (isHighRes) {
-            // Resize High-Res texture only if window dimensions changed
-            if (winWidth != highWidth || winHeight != highHeight) {
-                highWidth = winWidth;
-                highHeight = winHeight;
-                glBindTexture(GL_TEXTURE_2D, highResTexture);
-                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, highWidth, highHeight, 0, GL_RGB, GL_UNSIGNED_BYTE, NULL);
-                currentTile = 0;
-            }
-
-            glBindFramebuffer(GL_FRAMEBUFFER, highResFbo);
-            glViewport(0, 0, highWidth, highHeight);
-            blackHoleShader.setVec2("u_resolution", (float)highWidth, (float)highHeight);
-
-            // Render ONLY ONE horizontal slice per frame if not finished yet
-            if (currentTile < TOTAL_TILES) {
-                int sliceHeight = (highHeight + TOTAL_TILES - 1) / TOTAL_TILES;
-                int yStart = currentTile * sliceHeight;
-                int actualHeight = min(sliceHeight, highHeight - yStart);
-
-                if (actualHeight > 0) {
-                    glEnable(GL_SCISSOR_TEST);
-                    glScissor(0, yStart, highWidth, actualHeight);
-                    screenQuad.draw();
-                    glDisable(GL_SCISSOR_TEST);
-                }
-                currentTile++;
-            }
-
-            // Copy the progressively completed High-Res image to the screen
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, highResFbo);
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-            glBlitFramebuffer(0, 0, highWidth, highHeight,
-                              0, 0, winWidth, winHeight,
-                              GL_COLOR_BUFFER_BIT, GL_NEAREST);
-        } else {
-            // Fast Low-Res preview mode
-            int targetLowWidth = max(1, (int)(lowHeight * aspect));
-            if (targetLowWidth != lowWidth) {
-                lowWidth = targetLowWidth;
-                glBindTexture(GL_TEXTURE_2D, lowResTexture);
-                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, lowWidth, lowHeight, 0, GL_RGB, GL_UNSIGNED_BYTE, NULL);
-            }
-
-            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-            glViewport(0, 0, lowWidth, lowHeight);
-            blackHoleShader.setVec2("u_resolution", (float)lowWidth, (float)lowHeight);
-            screenQuad.draw();
-
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-            glBlitFramebuffer(0, 0, lowWidth, lowHeight,
-                              0, 0, winWidth, winHeight,
-                              GL_COLOR_BUFFER_BIT, GL_NEAREST);
-        }
-
-
-        glfwSwapBuffers(window);
-        glfwPollEvents();
     }
 
-    // Cleanup resources
-    glDeleteFramebuffers(1, &fbo);
-    glDeleteTextures(1, &lowResTexture);
-    glDeleteProgram(blackHoleShader.ID);
     glfwDestroyWindow(window);
     glfwTerminate();
     return 0;
 }
 
-
-
+#endif
