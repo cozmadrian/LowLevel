@@ -1,7 +1,7 @@
 #version 300 es
 precision highp float;
 precision highp int;
-precision highp sampler2D;
+precision highp samplerCube;
 
 out vec4 FragColor;
 
@@ -16,7 +16,7 @@ uniform vec3 u_camForward; // (r_hat, theta_hat, phi_hat)
 uniform vec3 u_camRight;
 uniform vec3 u_camUp;
 
-// Physics & Precomputed Camera Metric Uniforms (sent from KerrCamer.h)
+// Physics & Precomputed Camera Metric Uniforms (sent from KerrCamera.h)
 uniform float u_M;
 uniform float u_a;
 uniform float u_fov;
@@ -35,75 +35,55 @@ const float PI = 3.14159265359;
 const float HALF_PI = 1.57079632679;
 const float TWO_PI = 6.28318530718;
 
-uniform sampler2D u_skyTex;
-// Sample 4K NASA equirectangular starfield panorama
-vec3 sampleSkyFromDir(vec3 dir) {
-    vec3 d = normalize(dir);
-    // Convert 3D unit vector to spherical angles (theta in [0, PI], phi in [0, 2*PI])
-    float theta = acos(clamp(d.z, -1.0, 1.0));
-    float phi = atan(d.y, d.x);
-    if (phi < 0.0) phi += TWO_PI;
+uniform samplerCube u_skyCube;
 
-    float u = fract(phi / TWO_PI);
-    float v = clamp(theta / PI, 0.001, 0.999);
-    
-    vec3 sky = textureLod(u_skyTex, vec2(u, v), 0.0).rgb;
-    return pow(max(sky, vec3(1e-6)), vec3(0.55)) * 1.3;
-}
-
-// 6D State Vector packed into native GPU vector types
+// Singularity-free 8D State Vector: (r, vr) + unit sphere direction n + canonical tangent velocity w
 struct State {
-    vec4 pos; // x: t, y: r, z: theta, w: phi
-    vec2 vel; // x: vr, y: vtheta
+    vec2 rv; // x: r, y: vr
+    vec3 n;  // Boyer-Lindquist unit vector (sin(theta)cos(phi), sin(theta)sin(phi), cos(theta))
+    vec3 w;  // Canonical tangent velocity on S^2 (free of 1/sin^2(theta) pole singularity)
 };
 
 struct ConstantsOfMotion {
     float E;
     float Lz;
     float Q;
+    float K;
 };
 
 float Delta(float r, float a, float M) {
     return r * r - 2.0 * M * r + a * a;
 }
 
-// Geodesic equations of motion
+// Singularity-free geodesic equations of motion in Mino time
 State F(State Y, float a, float M, ConstantsOfMotion c) {
-    float r = Y.pos.y;
-    float theta = Y.pos.z;
-    float vr = Y.vel.x;
-    float vtheta = Y.vel.y;
-
-    float sin_t = sin(theta);
-    float cos_t = cos(theta);
-    float sin2 = sin_t * sin_t;
+    float r = Y.rv.x;
+    float vr = Y.rv.y;
     float r2_a2 = r * r + a * a;
-    
+
     float delta = Delta(r, a, M);
     float P = c.E * r2_a2 - a * c.Lz;
-    float Lz_aE = c.Lz - a * c.E;
-    float K = c.Q + Lz_aE * Lz_aE;
+    float Omega_f = (a * P) / delta - a * c.E;
+
+    float w2 = dot(Y.w, Y.w);
+    float a2E2_nz = (a * a * c.E * c.E) * Y.n.z;
+
+    vec3 zCrossN = vec3(-Y.n.y, Y.n.x, 0.0);
+    vec3 zCrossW = vec3(-Y.w.y, Y.w.x, 0.0);
 
     State dY;
-    dY.pos.x = (r2_a2 * P) / delta - a * (a * c.E * sin2 - c.Lz); // dt_dtau
-    dY.pos.y = vr;                                                // dr_dtau
-    dY.pos.z = vtheta;                                            // dtheta_dtau
-    dY.vel.x = 2.0 * c.E * r * P - (r - M) * K;                   // dvr_dtau
-
-    // Smooth pole protection (prevents Lz^2 / sin^4(theta) explosion near theta = 0 or PI)
-    // A.3, Avoiding the Coordinate Singularity at the Poles
-    float safe_sin2 = max(sin2, 1e-4);
-    dY.pos.w = (a * P) / delta - (a * c.E - c.Lz / safe_sin2);
-    dY.vel.y = cos_t * sin_t * ((c.Lz * c.Lz) / (safe_sin2 * safe_sin2) - a * a * c.E * c.E);
-
-
+    dY.rv.x = vr;
+    dY.rv.y = 2.0 * c.E * r * P - (r - M) * c.K;
+    dY.n = Y.w + Omega_f * zCrossN;
+    dY.w = -w2 * Y.n + Omega_f * zCrossW + a2E2_nz * (vec3(0.0, 0.0, 1.0) - Y.n.z * Y.n);
     return dY;
 }
 
 State addState(State a, State b, float scale) {
     State res;
-    res.pos = a.pos + b.pos * scale;
-    res.vel = a.vel + b.vel * scale;
+    res.rv = a.rv + b.rv * scale;
+    res.n  = a.n  + b.n  * scale;
+    res.w  = a.w  + b.w  * scale;
     return res;
 }
 
@@ -118,20 +98,17 @@ State step_rk4(State Y, float h, float a, float M, ConstantsOfMotion c) {
     State k4 = F(addState(Y, k3, h),  a, M, c);
 
     State nextY;
-    nextY.pos = Y.pos + h6 * (k1.pos + 2.0 * k2.pos + 2.0 * k3.pos + k4.pos);
-    nextY.vel = Y.vel + h6 * (k1.vel + 2.0 * k2.vel + 2.0 * k3.vel + k4.vel);
+    nextY.rv = Y.rv + h6 * (k1.rv + 2.0 * k2.rv + 2.0 * k3.rv + k4.rv);
+    nextY.n  = Y.n  + h6 * (k1.n  + 2.0 * k2.n  + 2.0 * k3.n  + k4.n);
+    nextY.w  = Y.w  + h6 * (k1.w  + 2.0 * k2.w  + 2.0 * k3.w  + k4.w);
     return nextY;
 }
 
 // Initialize ray state and Carter constants
 void init_ray(float x, float y, out State Y0, out ConstantsOfMotion c) {
-    // 1. Ray direction in camera's 3D orthonormal frame (Eq. A.8)
     vec3 rayCam = normalize(vec3(x, y, u_d));
-
-    // 2. Transform ray direction into FIDO local orthonormal basis {e_r, e_theta, e_phi} (Eq. A.10)
-    // Note: u_camUp already points toward -e_theta, so signs match Boyer-Lindquist basis directly
     vec3 nF = rayCam.x * u_camRight + rayCam.y * u_camUp + rayCam.z * u_camForward;
-    
+
     float nr = nF.x;
     float ntheta = nF.y;
     float nphi = nF.z;
@@ -139,7 +116,6 @@ void init_ray(float x, float y, out State Y0, out ConstantsOfMotion c) {
     float sqrt_Sigma0 = sqrt(u_cam_Sigma0);
     float sqrt_A0 = sqrt(u_cam_A0);
 
-    // 3. Canonical momenta & Carter constants (Eqs. A.11 & A.12)
     float omega0 = (2.0 * u_M * u_a * u_cam_r0) / u_cam_A0;
     c.Lz = (sqrt_A0 * u_cam_sin_t0 * nphi) / sqrt_Sigma0;
     c.E = sqrt((u_cam_Sigma0 * u_cam_Delta0) / u_cam_A0) - omega0 * c.Lz;
@@ -150,100 +126,98 @@ void init_ray(float x, float y, out State Y0, out ConstantsOfMotion c) {
 
     float P0 = c.E * (u_cam_r0 * u_cam_r0 + u_a * u_a) - u_a * c.Lz;
     float Lz_aE = c.Lz - u_a * c.E;
-    float K0 = c.Q + Lz_aE * Lz_aE;
-    float R0 = P0 * P0 - u_cam_Delta0 * K0;
+    c.K = c.Q + Lz_aE * Lz_aE;
+    float R0 = P0 * P0 - u_cam_Delta0 * c.K;
 
     float vr0 = sign(nr) * sqrt(max(0.0, R0));
 
-    // Start integration at camera's current (r0, theta0, phi0)
-    Y0.pos = vec4(0.0, u_cam_r0, u_cam_theta0, u_cam_phi0);
-    Y0.vel = vec2(vr0, vtheta0);
+    float sin_p0 = sin(u_cam_phi0);
+    float cos_p0 = cos(u_cam_phi0);
+    vec3 e_r0     = vec3(u_cam_sin_t0 * cos_p0, u_cam_sin_t0 * sin_p0, u_cam_cos_t0);
+    vec3 e_theta0 = vec3(u_cam_cos_t0 * cos_p0, u_cam_cos_t0 * sin_p0, -u_cam_sin_t0);
+    vec3 e_phi0   = vec3(-sin_p0, cos_p0, 0.0);
+    float w_phi0  = c.Lz / max(u_cam_sin_t0, 1e-4);
+
+    Y0.rv = vec2(u_cam_r0, vr0);
+    Y0.n  = e_r0;
+    Y0.w  = vtheta0 * e_theta0 + w_phi0 * e_phi0;
 }
 
-// Stabilized ray integration loop for float32 GPU
-// Stabilized & optimized ray integration loop for close-range camera
-vec3 trace_ray(State Y0, ConstantsOfMotion c) {
+// Stabilized geodesic ray integration with asymptotic 1/r Mino-time step bound
+void trace_ray(State Y0, ConstantsOfMotion c,
+               out bool escaped, out vec3 escapeDir,
+               out vec3 accumColor, out float transmittance) {
     State Y = Y0;
+    escaped = false;
+    escapeDir = vec3(0.0, 0.0, 1.0);
+    accumColor = vec3(0.0);
+    transmittance = 1.0;
 
-    float r_horizon = u_M + sqrt(u_M * u_M - u_a * u_a);
+    float r_horizon = u_M + sqrt(max(0.0, u_M * u_M - u_a * u_a));
     float r_disk_in = 3.8 * u_M;
     float r_disk_out = 13.5 * u_M;
-    
-    // Dynamic escape radius: no need to integrate far beyond the camera or disk
-    float r_escape = max(22.0 * u_M, u_cam_r0 * 1.2);
 
-    float h = u_highRes ? 0.008 : 0.015;
+    // Asymptotic escape sphere well beyond camera & disk
+    float r_escape = max(80.0 * u_M, u_cam_r0 * 4.0);
+
+    float base_h  = u_highRes ? 0.010 : 0.018;
+    float far_rel = u_highRes ? 0.035 : 0.060;
     int max_steps = u_highRes ? 2500 : 1200;
+    float M_scale = max(u_M, 0.05);
 
     for (int i = 0; i < max_steps; i++) {
-		float prev_phi = Y.pos.w;
-        float prev_r = Y.pos.y;
-        float prev_theta = Y.pos.z;
+        State prevY = Y;
+        float prev_r = Y.rv.x;
 
-        // 1. Adaptive step: keep fine steps across the entire accretion disk, boost only after r_disk_out
-        float dist_factor = max((prev_r - r_horizon) / 10.0, 0.05);
-        float pole_factor = max(abs(sin(prev_theta)), 0.08);
-        float escape_boost = (Y.vel.x > 0.0 && prev_r > r_disk_out) ? 2.5 : 1.0;
-        
-        float step = h * dist_factor * pole_factor * escape_boost;
+        // Bound Mino-time step by ~1/r at large r so dr/r stays bounded and RK4 stays stable
+        float r_safe = max(prev_r, r_horizon + 0.05 * M_scale);
+        float step_near = base_h * clamp((r_safe - r_horizon) / (5.0 * M_scale), 0.02, 1.0);
+        float step_far  = far_rel / max(r_safe * max(abs(c.E), 0.1), 1.0);
+        float step = min(step_near, step_far);
 
         Y = step_rk4(Y, step, u_a, u_M, c);
 
-        // Pole bounce handling
-        if (Y.pos.z < 0.0) {
-            Y.pos.z = -Y.pos.z;
-            Y.pos.w += PI;
-            Y.vel.y = -Y.vel.y;
-        } else if (Y.pos.z > PI) {
-            Y.pos.z = TWO_PI - Y.pos.z;
-            Y.pos.w += PI;
-            Y.vel.y = -Y.vel.y;
-        }
+        // Keep n on unit sphere and w tangent to n
+        Y.n = normalize(Y.n);
+        Y.w -= dot(Y.n, Y.w) * Y.n;
 
-        float r = Y.pos.y;
-        float theta = Y.pos.z;
+        float r = Y.rv.x;
 
         // Safety check against NaN/Inf
         if (isnan(r) || isinf(r)) {
-            return vec3(0.0);
+            break;
         }
 
-        // 2. Event Horizon & Trapped Photon Early-Exit
-        // Any inward-moving photon (vr < 0) below 1.25 * r_horizon is doomed
+        // Event Horizon capture
         if (r <= r_horizon * 1.02) {
-            return vec3(0.0);
+            break;
         }
 
-        // 3. Equatorial plane crossing (Accretion Disk with smooth anti-aliased edges)
+        // Equatorial plane crossing (n.z == 0) -> Accretion Disk
         if (i > 0 && abs(r - prev_r) < 2.0 * u_M) {
-            if ((prev_theta - HALF_PI) * (theta - HALF_PI) <= 0.0) {
-                float d1 = abs(prev_theta - HALF_PI);
-                float d2 = abs(theta - HALF_PI);
+            if (prevY.n.z * Y.n.z <= 0.0) {
+                float d1 = abs(prevY.n.z);
+                float d2 = abs(Y.n.z);
                 float t_cross = d1 / (d1 + d2 + 1e-7);
-                float r_cross = prev_r + t_cross * (r - prev_r);
+                float r_cross = mix(prev_r, r, t_cross);
 
-                                if (r_disk_in <= r_cross && r_cross <= r_disk_out) {
-                    // Interpolate azimuthal angle phi at crossing for swirling gas structure
-                    float phi_cross = Y.pos.w - u_time * 0.15;
+                if (r_disk_in <= r_cross && r_cross <= r_disk_out) {
+                    vec3 n_cross = normalize(mix(prevY.n, Y.n, t_cross));
+                    float phi_cross = atan(n_cross.y, n_cross.x) - u_time * 0.15;
 
-                    // 1. Relativistic Keplerian angular velocity in Kerr metric (prograde)
                     float sqrtM = sqrt(u_M);
                     float Omega = sqrtM / (pow(r_cross, 1.5) + u_a * sqrtM);
 
-                    // 2. Time dilation factor u^t for equatorial circular orbit
-                    float inv_ut2 = 1.0 - (2.0 * u_M) / r_cross 
-                                  + (4.0 * u_a * u_M * Omega) / r_cross 
+                    float inv_ut2 = 1.0 - (2.0 * u_M) / r_cross
+                                  + (4.0 * u_a * u_M * Omega) / r_cross
                                   - (r_cross * r_cross + u_a * u_a + (2.0 * u_a * u_a * u_M) / r_cross) * Omega * Omega;
                     float ut = inversesqrt(max(inv_ut2, 1e-4));
 
-                    // 3. Doppler & gravitational redshift factor g = E_obs / E_em
                     float g = 1.0 / (ut * (1.0 - Omega * (c.Lz / max(c.E, 1e-5))));
                     g = clamp(g, 0.35, 2.2);
 
-                    // Relativistic beaming intensity boost (g^3)
                     float beaming = pow(g, 3.0);
 
-                    // Smooth inner/outer edges + swirling spiral rings
                     float inner_fade = smoothstep(r_disk_in, r_disk_in + 0.5 * u_M, r_cross);
                     float outer_fade = 1.0 - smoothstep(r_disk_out - 1.5 * u_M, r_disk_out, r_cross);
                     float edge_mask = inner_fade * outer_fade;
@@ -252,72 +226,86 @@ vec3 trace_ray(State Y0, ConstantsOfMotion c) {
                     float radial_grad = 1.0 - (r_cross - r_disk_in) / (r_disk_out - r_disk_in);
                     float baseIntensity = radial_grad * rings * edge_mask * beaming;
 
-                    // 4. Color temperature shift (blueshift -> white/cyan, redshift -> deep red/orange)
                     vec3 hotBlue  = vec3(0.75, 0.88, 1.0);
                     vec3 warmGold = vec3(1.0,  0.55, 0.15);
                     vec3 coolRed  = vec3(0.65, 0.12, 0.02);
 
-                    vec3 baseColor = (g > 1.0) 
+                    vec3 baseColor = (g > 1.0)
                         ? mix(warmGold, hotBlue, clamp((g - 1.0) * 1.2, 0.0, 1.0))
                         : mix(coolRed, warmGold, clamp((g - 0.4) / 0.6, 0.0, 1.0));
 
                     vec3 diskColor = baseColor * baseIntensity * 1.4;
 
-                    // Blend smoothly with background sky at outer rim
-                    vec3 skyBg = sampleSkyFromDir(vec3(sin(theta)*cos(Y.pos.w), sin(theta)*sin(Y.pos.w), cos(theta)));
-                    return mix(skyBg, diskColor, edge_mask);
+                    accumColor += transmittance * diskColor;
+                    transmittance *= (1.0 - edge_mask);
+                    if (transmittance < 0.01) {
+                        break;
+                    }
                 }
-
             }
         }
 
-        // 4. Escape to infinity (Celestial sphere)
-        //if (r > r_escape) {
-        //    float phi = Y.pos.w;
-        //    float grid = mod(floor(theta * 10.0) + floor(phi * 10.0), 2.0);
-        //    return (abs(grid) < 0.5) ? vec3(0.05, 0.05, 0.15) : vec3(0.1, 0.1, 0.25);
-        //}
+        // Escape to asymptotic celestial sphere (interpolated to exact r_escape)
         if (r > r_escape) {
-            float phi = Y.pos.w;
-            float sin_t = sin(theta);
-            float cos_t = cos(theta);
-            float sin_p = sin(phi);
-            float cos_p = cos(phi);
+            if (r > prev_r) {
+                float t_esc = clamp((r_escape - prev_r) / max(r - prev_r, 1e-6), 0.0, 1.0);
+                Y.rv = mix(prevY.rv, Y.rv, t_esc);
+                Y.n  = normalize(mix(prevY.n, Y.n, t_esc));
+                Y.w  = mix(prevY.w, Y.w, t_esc);
+                r = Y.rv.x;
+            }
 
-            // Compute instantaneous velocities (dr/dtau, dtheta/dtau, dphi/dtau)
-            float vr = Y.vel.x;
-            float vtheta = Y.vel.y;
             float delta = Delta(r, u_a, u_M);
             float P = c.E * (r * r + u_a * u_a) - u_a * c.Lz;
-            float safe_sin2 = max(sin_t * sin_t, 1e-4);
-            float vphi = (u_a * P) / delta - (u_a * c.E - c.Lz / safe_sin2);
+            float Omega_f = (u_a * P) / delta - u_a * c.E;
+            vec3 dn = Y.w + Omega_f * vec3(-Y.n.y, Y.n.x, 0.0);
 
-            // Convert spherical velocity to 3D Cartesian asymptotic ray direction
-            vec3 e_r     = vec3(sin_t * cos_p, sin_t * sin_p, cos_t);
-            vec3 e_theta = vec3(cos_t * cos_p, cos_t * sin_p, -sin_t);
-            vec3 e_phi   = vec3(-sin_p, cos_p, 0.0);
-
-            vec3 rayDir = vr * e_r + (r * vtheta) * e_theta + (r * sin_t * vphi) * e_phi;
-            return sampleSkyFromDir(rayDir);
+            escapeDir = normalize(Y.rv.y * Y.n + r * dn);
+            escaped = true;
+            break;
         }
     }
-
-    return vec3(0.0);
 }
 
 void main() {
     // Centered normalized screen coordinates in [-0.5, 0.5]
     vec2 uv = (gl_FragCoord.xy / u_resolution) - 0.5;
-    
-    float x = uv.x * u_fov * u_aspect + 1e-4;
-	float y = uv.y * u_fov + 1e-5;
+
+    float x = uv.x * u_fov * u_aspect;
+    float y = uv.y * u_fov;
 
     State Y0;
     ConstantsOfMotion c;
     init_ray(x, y, Y0, c);
 
-    vec3 color = trace_ray(Y0, c);
+    bool escaped = false;
+    vec3 escapeDir = vec3(0.0, 0.0, 1.0);
+    vec3 accumColor = vec3(0.0);
+    float transmittance = 1.0;
+
+    trace_ray(Y0, c, escaped, escapeDir, accumColor, transmittance);
+
+    // Clamp mipmap gradient so strong Einstein lensing stays razor-sharp instead of blurring
+    vec3 d = normalize(escapeDir);
+    vec3 ddx = dFdx(d);
+    vec3 ddy = dFdy(d);
+    float maxGrad = 0.0018;
+    float lenX = length(ddx);
+    float lenY = length(ddy);
+    if (!escaped) {
+        ddx = vec3(0.0);
+        ddy = vec3(0.0);
+    } else {
+        if (lenX > maxGrad) ddx *= (maxGrad / lenX);
+        if (lenY > maxGrad) ddy *= (maxGrad / lenY);
+    }
+
+    vec3 color = accumColor;
+    if (escaped) {
+        vec3 sky = textureGrad(u_skyCube, d, ddx, ddy).rgb;
+        sky = pow(max(sky, vec3(1e-6)), vec3(0.80)) * 1.15;
+        color += transmittance * sky;
+    }
+
     FragColor = vec4(clamp(color, 0.0, 1.0), 1.0);
 }
-
-

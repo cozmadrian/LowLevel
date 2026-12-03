@@ -106,7 +106,17 @@ private:
         if (pos != std::string::npos) {
             src.replace(pos, esHeader.size(), "#version 330 core");
         }
-        return src;
+        // Remove ES precision statements cleanly for strict desktop OpenGL 3.3 Core compilers
+        std::istringstream in(src);
+        std::ostringstream out;
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.rfind("precision ", 0) == 0) {
+                continue;
+            }
+            out << line << '\n';
+        }
+        return out.str();
     }
 #endif
 

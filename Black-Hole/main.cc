@@ -31,6 +31,13 @@ using namespace std;
 // Global flags and simulation state
 bool isHighRes = false;
 bool reloadShaderRequested = false;
+bool toggleSkyRequested = false;
+int activeSkyIndex = 0;
+
+const char* SKYBOX_DIRS[2] = {
+    "assets/skybox_milkyway",
+    "assets/skybox_starmap"
+};
 
 // Interactive preview state (drops to Low Res while moving or resizing)
 double lastInteractionTime = 0.0;
@@ -89,6 +96,51 @@ static unsigned char* loadImageAsset(const char* path, int* width, int* height, 
 #endif
 }
 
+static bool loadSkyCubemap(unsigned int cubemapTex, const std::string& folder) {
+    static const char* FACE_NAMES[6] = {
+        "px.jpg", "nx.jpg", "py.jpg", "ny.jpg", "pz.jpg", "nz.jpg"
+    };
+
+    glBindTexture(GL_TEXTURE_CUBE_MAP, cubemapTex);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+
+    bool allOk = true;
+    int faceW = 0, faceH = 0;
+    for (int i = 0; i < 6; ++i) {
+        std::string path = folder + "/" + FACE_NAMES[i];
+        int w = 0, h = 0, nrChannels = 0;
+        unsigned char* data = loadImageAsset(path.c_str(), &w, &h, &nrChannels);
+        if (data) {
+            glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + i, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
+            faceW = w;
+            faceH = h;
+            stbi_image_free(data);
+        } else {
+#ifdef __ANDROID__
+            LOGE("ERROR: Failed to load cubemap face: %s", path.c_str());
+#else
+            cout << "ERROR: Failed to load cubemap face: " << path << endl;
+#endif
+            allOk = false;
+        }
+    }
+
+    if (allOk) {
+        glGenerateMipmap(GL_TEXTURE_CUBE_MAP);
+        glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+#ifdef __ANDROID__
+        LOGI("Loaded skybox cubemap (%s): 6x %dx%d", folder.c_str(), faceW, faceH);
+#else
+        cout << "Loaded skybox cubemap (" << folder << "): 6x " << faceW << "x" << faceH << endl;
+#endif
+    }
+    return allOk;
+}
+
 struct BlackHoleRenderer {
     Shader blackHoleShader;
     ScreenQuad screenQuad;
@@ -104,35 +156,11 @@ struct BlackHoleRenderer {
 
     BlackHoleRenderer()
         : blackHoleShader("shaders/vertex.glsl", "shaders/blackhole.glsl") {
+#ifndef __ANDROID__
+        glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
+#endif
         glGenTextures(1, &skyTexture);
-        glBindTexture(GL_TEXTURE_2D, skyTexture);
-
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-
-        int skyWidth = 0, skyHeight = 0, nrChannels = 0;
-        unsigned char* data = loadImageAsset("assets/hiptyc_2020_4k_print.jpg", &skyWidth, &skyHeight, &nrChannels);
-        if (data) {
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, skyWidth, skyHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
-            glGenerateMipmap(GL_TEXTURE_2D);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-#ifdef __ANDROID__
-            LOGI("Loaded NASA 4K sky texture (RGBA): %dx%d", skyWidth, skyHeight);
-#else
-            cout << "Loaded NASA 4K sky texture (RGBA): " << skyWidth << "x" << skyHeight << endl;
-#endif
-        } else {
-#ifdef __ANDROID__
-            LOGE("ERROR: Failed to load sky texture!");
-#else
-            cout << "ERROR: Failed to load sky texture!" << endl;
-#endif
-        }
-        stbi_image_free(data);
+        loadSkyCubemap(skyTexture, SKYBOX_DIRS[activeSkyIndex]);
 
         // Offscreen Framebuffer Object (FBO) for fast low-resolution preview
         glGenFramebuffers(1, &fbo);
@@ -181,6 +209,11 @@ struct BlackHoleRenderer {
             reloadShaderRequested = false;
         }
 
+        if (toggleSkyRequested) {
+            loadSkyCubemap(skyTexture, SKYBOX_DIRS[activeSkyIndex]);
+            toggleSkyRequested = false;
+        }
+
         float aspect = static_cast<float>(winWidth) / static_cast<float>(winHeight);
 
         blackHoleShader.use();
@@ -193,8 +226,8 @@ struct BlackHoleRenderer {
         camera.uploadUniforms(blackHoleShader, a, M);
 
         glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, skyTexture);
-        glUniform1i(glGetUniformLocation(blackHoleShader.ID, "u_skyTex"), 0);
+        glBindTexture(GL_TEXTURE_CUBE_MAP, skyTexture);
+        glUniform1i(glGetUniformLocation(blackHoleShader.ID, "u_skyCube"), 0);
 
         if (isHighRes) {
             if (winWidth != highWidth || winHeight != highHeight) {
@@ -427,6 +460,15 @@ static int32_t handleAndroidInput(struct android_app* app, AInputEvent* event) {
             return 1;
         }
 
+        if (actionMasked == AMOTION_EVENT_ACTION_POINTER_DOWN && pointerCount == 3) {
+            activeSkyIndex = (activeSkyIndex + 1) % 2;
+            toggleSkyRequested = true;
+            currentTile = 0;
+            engine->trackingPinch = false;
+            engine->trackingSingle = false;
+            return 1;
+        }
+
         if (actionMasked == AMOTION_EVENT_ACTION_POINTER_DOWN && pointerCount >= 2) {
             float x0 = AMotionEvent_getX(event, 0);
             float y0 = AMotionEvent_getY(event, 0);
@@ -632,6 +674,12 @@ void key_callback(GLFWwindow* window, int key, int scancode, int action, int mod
     if (key == GLFW_KEY_R && action == GLFW_PRESS) {
         reloadShaderRequested = true;
         cout << "Reloading shaders from disk..." << endl;
+    }
+
+    if (key == GLFW_KEY_T && action == GLFW_PRESS) {
+        activeSkyIndex = (activeSkyIndex + 1) % 2;
+        toggleSkyRequested = true;
+        currentTile = 0;
     }
 
     if (action == GLFW_PRESS || action == GLFW_REPEAT) {

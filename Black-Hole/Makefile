@@ -122,11 +122,14 @@ $(ANDROID_KEYSTORE):
 		-alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
 		-dname "CN=Android Debug,O=Android,C=US"
 
-$(ANDROID_APK_OUT): $(ANDROID_SO_FILES) $(ANDROID_KEYSTORE) android/AndroidManifest.xml android/res/values/strings.xml shaders/vertex.glsl shaders/blackhole.glsl assets/hiptyc_2020_4k_print.jpg
+ANDROID_SKYBOX_FILES = $(wildcard assets/skybox_milkyway/*.jpg assets/skybox_starmap/*.jpg)
+
+$(ANDROID_APK_OUT): $(ANDROID_SO_FILES) $(ANDROID_KEYSTORE) android/AndroidManifest.xml android/res/values/strings.xml shaders/vertex.glsl shaders/blackhole.glsl $(ANDROID_SKYBOX_FILES)
 	@rm -rf $(ANDROID_BUILD_DIR)/apk_assets $(ANDROID_BUILD_DIR)/res.zip $(ANDROID_BUILD_DIR)/unaligned.apk $(ANDROID_BUILD_DIR)/aligned.apk
-	@mkdir -p $(ANDROID_BUILD_DIR)/apk_assets/shaders $(ANDROID_BUILD_DIR)/apk_assets/assets
+	@mkdir -p $(ANDROID_BUILD_DIR)/apk_assets/shaders $(ANDROID_BUILD_DIR)/apk_assets/assets/skybox_milkyway $(ANDROID_BUILD_DIR)/apk_assets/assets/skybox_starmap
 	@cp shaders/vertex.glsl shaders/blackhole.glsl $(ANDROID_BUILD_DIR)/apk_assets/shaders/
-	@cp assets/hiptyc_2020_4k_print.jpg $(ANDROID_BUILD_DIR)/apk_assets/assets/
+	@cp assets/skybox_milkyway/*.jpg $(ANDROID_BUILD_DIR)/apk_assets/assets/skybox_milkyway/
+	@cp assets/skybox_starmap/*.jpg $(ANDROID_BUILD_DIR)/apk_assets/assets/skybox_starmap/
 	$(AAPT2) compile --dir android/res -o $(ANDROID_BUILD_DIR)/res.zip
 	$(AAPT2) link -o $(ANDROID_BUILD_DIR)/unaligned.apk \
 		-I $(ANDROID_PLATFORM)/android.jar \
