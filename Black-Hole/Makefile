@@ -6,7 +6,16 @@ CFLAGS   = -O3
 
 # 2. Includes & Libraries (GLFW, OpenGL, GLAD)
 GLAD_INC = -I./glad/include
-LDLIBS   = -lglfw -lGL -ldl -lpthread -lm
+UNAME_S := $(shell uname -s)
+
+ifeq ($(UNAME_S),Darwin)
+    MAC_PREFIX ?= /opt/local
+    INC_FLAGS   = $(GLAD_INC) -I$(MAC_PREFIX)/include
+    LDLIBS      = -L$(MAC_PREFIX)/lib -lglfw -framework OpenGL -framework Cocoa -framework IOKit -framework CoreVideo
+else
+    INC_FLAGS   = $(GLAD_INC)
+    LDLIBS      = -lglfw -lGL -ldl -lpthread -lm
+endif
 
 # Header files tracked for automatic recompilation
 HEADERS  = Shaders.h ScreenQuad.h KerrCamera.h
@@ -21,7 +30,7 @@ Black_Hole: Black_Hole.o glad.o
 
 # Rule 2: Compile main.cc (recompiles if main.cc or any .h changes)
 Black_Hole.o: main.cc $(HEADERS)
-	$(CXX) $(CXXFLAGS) $(GLAD_INC) -c main.cc -o Black_Hole.o
+	$(CXX) $(CXXFLAGS) $(INC_FLAGS) -c main.cc -o Black_Hole.o
 
 # Rule 3: Compile GLAD C loader
 glad.o: glad/src/glad.c
