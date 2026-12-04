@@ -298,6 +298,10 @@ struct AndroidEngine {
     // Touch gesture state
     bool trackingSingle = false;
     bool trackingPinch = false;
+    bool singleMovedPastSlop = false;
+    float downX = 0.0f;
+    float downY = 0.0f;
+    double downTime = -1.0;
     float lastTouchX = 0.0f;
     float lastTouchY = 0.0f;
     float lastPinchDist = 0.0f;
@@ -438,21 +442,10 @@ static int32_t handleAndroidInput(struct android_app* app, AInputEvent* event) {
         if (actionMasked == AMOTION_EVENT_ACTION_DOWN) {
             float x = AMotionEvent_getX(event, 0);
             float y = AMotionEvent_getY(event, 0);
-            double now = getAppTimeSeconds();
-            float tapDx = x - engine->lastTapX;
-            float tapDy = y - engine->lastTapY;
-            if (engine->lastTapTime > 0.0 && (now - engine->lastTapTime) < 0.30 &&
-                (tapDx * tapDx + tapDy * tapDy) < 3600.0f) {
-                isHighRes = !isHighRes;
-                wasHighResBeforeInteraction = false;
-                currentTile = 0;
-                engine->lastTapTime = -1.0;
-                LOGI("Mode: %s", isHighRes ? "HIGH RES" : "LOW RES");
-            } else {
-                engine->lastTapTime = now;
-                engine->lastTapX = x;
-                engine->lastTapY = y;
-            }
+            engine->downX = x;
+            engine->downY = y;
+            engine->downTime = static_cast<double>(AMotionEvent_getEventTime(event)) * 1e-9;
+            engine->singleMovedPastSlop = false;
             engine->lastTouchX = x;
             engine->lastTouchY = y;
             engine->trackingSingle = true;
@@ -466,6 +459,8 @@ static int32_t handleAndroidInput(struct android_app* app, AInputEvent* event) {
             currentTile = 0;
             engine->trackingPinch = false;
             engine->trackingSingle = false;
+            engine->singleMovedPastSlop = true;
+            engine->lastTapTime = -1.0;
             return 1;
         }
 
@@ -479,6 +474,8 @@ static int32_t handleAndroidInput(struct android_app* app, AInputEvent* event) {
             engine->lastMidY = 0.5f * (y0 + y1);
             engine->trackingPinch = true;
             engine->trackingSingle = false;
+            engine->singleMovedPastSlop = true;
+            engine->lastTapTime = -1.0;
             return 1;
         }
 
@@ -515,13 +512,24 @@ static int32_t handleAndroidInput(struct android_app* app, AInputEvent* event) {
                 float x = AMotionEvent_getX(event, 0);
                 float y = AMotionEvent_getY(event, 0);
                 if (engine->trackingSingle) {
-                    float dx = x - engine->lastTouchX;
-                    float dy = engine->lastTouchY - y;
-                    camera.processMouse(dx, dy, 0.004f);
-                    triggerInteractivePreview();
+                    if (!engine->singleMovedPastSlop) {
+                        float totalDist = std::hypot(x - engine->downX, y - engine->downY);
+                        float slop = std::max(14.0f, 0.015f * static_cast<float>(std::min(engine->width, engine->height)));
+                        if (totalDist > slop) {
+                            engine->singleMovedPastSlop = true;
+                            engine->lastTouchX = x;
+                            engine->lastTouchY = y;
+                        }
+                    }
+                    if (engine->singleMovedPastSlop) {
+                        float dx = x - engine->lastTouchX;
+                        float dy = engine->lastTouchY - y;
+                        camera.processMouse(dx, dy, 0.004f);
+                        triggerInteractivePreview();
+                        engine->lastTouchX = x;
+                        engine->lastTouchY = y;
+                    }
                 }
-                engine->lastTouchX = x;
-                engine->lastTouchY = y;
                 engine->trackingSingle = true;
                 engine->trackingPinch = false;
                 return 1;
@@ -534,7 +542,35 @@ static int32_t handleAndroidInput(struct android_app* app, AInputEvent* event) {
             return 1;
         }
 
-        if (actionMasked == AMOTION_EVENT_ACTION_UP || actionMasked == AMOTION_EVENT_ACTION_CANCEL) {
+        if (actionMasked == AMOTION_EVENT_ACTION_UP) {
+            float x = AMotionEvent_getX(event, 0);
+            float y = AMotionEvent_getY(event, 0);
+            double eventSec = static_cast<double>(AMotionEvent_getEventTime(event)) * 1e-9;
+            if (engine->trackingSingle && !engine->singleMovedPastSlop && (eventSec - engine->downTime) < 0.30) {
+                float tapRadius = std::max(120.0f, 0.12f * static_cast<float>(std::min(engine->width, engine->height)));
+                float tapDx = x - engine->lastTapX;
+                float tapDy = y - engine->lastTapY;
+                if (engine->lastTapTime > 0.0 && (eventSec - engine->lastTapTime) < 0.45 &&
+                    (tapDx * tapDx + tapDy * tapDy) <= (tapRadius * tapRadius)) {
+                    // Use logical high-res state (in case interactive preview temporarily paused it)
+                    bool nextHighRes = !(isHighRes || wasHighResBeforeInteraction);
+                    isHighRes = nextHighRes;
+                    wasHighResBeforeInteraction = false;
+                    currentTile = 0;
+                    engine->lastTapTime = -1.0;
+                    LOGI("Mode: %s", isHighRes ? "HIGH RES" : "LOW RES");
+                } else {
+                    engine->lastTapTime = eventSec;
+                    engine->lastTapX = x;
+                    engine->lastTapY = y;
+                }
+            }
+            engine->trackingSingle = false;
+            engine->trackingPinch = false;
+            return 1;
+        }
+
+        if (actionMasked == AMOTION_EVENT_ACTION_CANCEL) {
             engine->trackingSingle = false;
             engine->trackingPinch = false;
             return 1;
@@ -641,6 +677,14 @@ void scroll_callback(GLFWwindow* window, double xoffset, double yoffset) {
     triggerInteractivePreview();
 }
 
+void updateWindowTitle(GLFWwindow* window) {
+    float r_horizon = M + std::sqrt(std::max(0.0f, M * M - a * a));
+    const char* zone = (camera.r0 <= r_horizon) ? " [INSIDE HORIZON]" : "";
+    char titleBuffer[128];
+    snprintf(titleBuffer, sizeof(titleBuffer), "Kerr Black-Hole | a = %.3f | r0 = %.2f%s", a, camera.r0, zone);
+    glfwSetWindowTitle(window, titleBuffer);
+}
+
 // Smooth continuous 3D movement (called every frame inside while loop)
 void processContinuousMovement(GLFWwindow* window, float deltaTime) {
     float forward = 0.0f, right = 0.0f, up = 0.0f;
@@ -656,6 +700,7 @@ void processContinuousMovement(GLFWwindow* window, float deltaTime) {
 
     if (forward != 0.0f || right != 0.0f || up != 0.0f) {
         camera.move3D(forward, right, up, moveSpeed);
+        updateWindowTitle(window);
         triggerInteractivePreview();
     }
 }
@@ -691,9 +736,7 @@ void key_callback(GLFWwindow* window, int key, int scancode, int action, int mod
         if (key == GLFW_KEY_RIGHT) { a = min(0.998f, a + 0.02f); moved = true; }
         if (key == GLFW_KEY_LEFT)  { a = max(0.0f, a - 0.02f); moved = true; }
 
-        char titleBuffer[128];
-        snprintf(titleBuffer, sizeof(titleBuffer), "Kerr Black-Hole | a = %.3f | r0 = %.1f", a, camera.r0);
-        glfwSetWindowTitle(window, titleBuffer);
+        updateWindowTitle(window);
 
         if (moved) {
             triggerInteractivePreview();
@@ -718,13 +761,14 @@ int main() {
     glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GL_TRUE);
 #endif
 
-    std::string title = "Kerr Black-Hole Simulation | a = " + std::to_string(a);
-    GLFWwindow* window = glfwCreateWindow(1920, 1080, title.c_str(), NULL, NULL);
+    GLFWwindow* window = glfwCreateWindow(1920, 1080, "Kerr Black-Hole", NULL, NULL);
 
     if (!window) {
         glfwTerminate();
         return -1;
     }
+
+    updateWindowTitle(window);
 
     glfwMakeContextCurrent(window);
     glfwSetKeyCallback(window, key_callback);
