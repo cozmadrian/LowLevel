@@ -69,7 +69,6 @@ public:
             baseUp      * std::sin(pitch)
         );
         Vec3 camRight = normalize(cross(camForward, baseUp));
-        Vec3 camUp    = cross(camRight, camForward);
 
         // Current 3D Cartesian position
         Vec3 pos = e_r * r0;

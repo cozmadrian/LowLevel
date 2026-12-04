@@ -1,0 +1,12 @@
+build-win/
+build/
+build-android/
+Black_Hole
+Black_Hole.exe
+Black_Hole.apk.idsig
+*.o
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib

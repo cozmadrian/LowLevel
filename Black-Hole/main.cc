@@ -1,3 +1,12 @@
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#endif
+
 #include <glad/glad.h>
 #include <GLFW/glfw3.h>
 #include <iostream>
@@ -5,6 +14,8 @@
 #include <string>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
 
 #include "Shaders.h"
 #include "ScreenQuad.h"
@@ -13,13 +24,29 @@
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb/stb_image.h>
 
+#ifdef _WIN32
+// Prefer discrete NVIDIA / AMD GPU on Windows systems with hybrid graphics
+extern "C" {
+    __declspec(dllexport) unsigned long NvOptimusEnablement = 0x00000001;
+    __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+}
+#endif
+
 using namespace std;
 
 // Global flags and simulation state
 bool isHighRes = false;
+bool alwaysHighRes = false;
+bool vsyncEnabled = true;
 bool reloadShaderRequested = false;
 bool toggleSkyRequested = false;
 int activeSkyIndex = 0;
+
+double currentFps = 0.0;
+double currentFrameMs = 0.0;
+int fpsFrameCount = 0;
+double fpsSampleStart = 0.0;
+double lastTitleUpdateTime = 0.0;
 
 const char* SKYBOX_DIRS[2] = {
     "assets/skybox_milkyway",
@@ -36,8 +63,74 @@ float M = 1.5f;
 float a = 0.6f;
 KerrCam camera(20.0f, 82.0f);
 
+static void ensureWorkingDirectory(const char* argv0) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    auto hasAssets = [&](const fs::path& dir) -> bool {
+        return fs::exists(dir / "shaders" / "blackhole.glsl", ec) &&
+               fs::exists(dir / "assets" / "skybox_milkyway" / "px.jpg", ec);
+    };
+
+    if (hasAssets(fs::current_path(ec))) {
+        return;
+    }
+
+    const fs::path relativeCandidates[] = {
+        fs::path("Black-Hole"),
+        fs::path(".."),
+        fs::path("../.."),
+        fs::path("../../Black-Hole")
+    };
+    for (const auto& candidate : relativeCandidates) {
+        if (hasAssets(candidate)) {
+            fs::current_path(candidate, ec);
+            return;
+        }
+    }
+
+    if (argv0 && argv0[0] != '\0') {
+        fs::path exePath = fs::weakly_canonical(fs::path(argv0), ec);
+        fs::path exeDir = exePath.parent_path();
+        const fs::path exeCandidates[] = {
+            exeDir,
+            exeDir.parent_path(),
+            exeDir.parent_path().parent_path(),
+            exeDir.parent_path().parent_path() / "Black-Hole"
+        };
+        for (const auto& candidate : exeCandidates) {
+            if (!candidate.empty() && hasAssets(candidate)) {
+                fs::current_path(candidate, ec);
+                return;
+            }
+        }
+    }
+}
+
+static void printUsageAndControls(const char* exeName) {
+    cout << "Usage: " << (exeName ? exeName : "Black_Hole") << " [options]\n"
+         << "  --always-high-res, --highres   Keep full High-Res enabled continuously (no Low-Res drop)\n"
+         << "  --no-vsync                     Disable V-Sync for uncapped GPU framerate measurement\n"
+         << "  --help, -h                     Show this help\n\n"
+         << "Controls:\n"
+         << "  Left Click        Toggle mouse look capture\n"
+         << "  Mouse Wheel       Adjust FOV (zoom)\n"
+         << "  W/A/S/D           Move in 3D\n"
+         << "  Space / Shift     Move up / down\n"
+         << "  Up / Down         Adjust polar angle theta0\n"
+         << "  Left / Right      Adjust black hole spin a\n"
+         << "  F                 Toggle ALWAYS HIGH-RES (full frame every frame for GPU benchmark)\n"
+         << "  H                 Toggle Progressive HIGH-RES (12-tile render when idle)\n"
+         << "  V                 Toggle V-Sync ON / OFF\n"
+         << "  T                 Switch skybox\n"
+         << "  R                 Reload shaders from disk\n"
+         << "  Esc               Quit\n" << endl;
+}
+
 // Temporarily switch to Low Res during movement or window resizing
 void triggerInteractivePreview() {
+    if (alwaysHighRes) {
+        return;
+    }
     currentTile = 0;
     if (isHighRes) {
         wasHighResBeforeInteraction = true;
@@ -126,12 +219,30 @@ void scroll_callback(GLFWwindow* window, double xoffset, double yoffset) {
     triggerInteractivePreview();
 }
 
+void resetFpsCounter() {
+    currentFps = 0.0;
+    currentFrameMs = 0.0;
+    fpsFrameCount = 0;
+    fpsSampleStart = glfwGetTime();
+}
+
 void updateWindowTitle(GLFWwindow* window) {
     float r_horizon = M + std::sqrt(std::max(0.0f, M * M - a * a));
     const char* zone = (camera.r0 <= r_horizon) ? " [INSIDE HORIZON]" : "";
-    char titleBuffer[128];
-    snprintf(titleBuffer, sizeof(titleBuffer), "Kerr Black-Hole | a = %.3f | r0 = %.2f%s", a, camera.r0, zone);
+    const char* resMode = alwaysHighRes ? "ALWAYS HIGH-RES" : (isHighRes ? "HIGH-RES" : "LOW-RES");
+    const char* vsyncTag = vsyncEnabled ? "" : " | VSYNC OFF";
+    char titleBuffer[256];
+    if (currentFps > 0.0) {
+        std::snprintf(titleBuffer, sizeof(titleBuffer),
+                      "Kerr Black-Hole | a = %.3f | r0 = %.2f%s | %s%s | %.1f FPS (%.1f ms)",
+                      a, camera.r0, zone, resMode, vsyncTag, currentFps, currentFrameMs);
+    } else {
+        std::snprintf(titleBuffer, sizeof(titleBuffer),
+                      "Kerr Black-Hole | a = %.3f | r0 = %.2f%s | %s%s",
+                      a, camera.r0, zone, resMode, vsyncTag);
+    }
     glfwSetWindowTitle(window, titleBuffer);
+    lastTitleUpdateTime = glfwGetTime();
 }
 
 // Smooth continuous 3D movement (called every frame inside while loop)
@@ -149,7 +260,9 @@ void processContinuousMovement(GLFWwindow* window, float deltaTime) {
 
     if (forward != 0.0f || right != 0.0f || up != 0.0f) {
         camera.move3D(forward, right, up, moveSpeed);
-        updateWindowTitle(window);
+        if (glfwGetTime() - lastTitleUpdateTime >= 0.10) {
+            updateWindowTitle(window);
+        }
         triggerInteractivePreview();
     }
 }
@@ -159,11 +272,36 @@ void key_callback(GLFWwindow* window, int key, int scancode, int action, int mod
     if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS)
         glfwSetWindowShouldClose(window, GLFW_TRUE);
 
-    if (key == GLFW_KEY_H && action == GLFW_PRESS) {
-        isHighRes = !isHighRes;
+    if (key == GLFW_KEY_F && action == GLFW_PRESS) {
+        alwaysHighRes = !alwaysHighRes;
+        isHighRes = alwaysHighRes;
         wasHighResBeforeInteraction = false;
         currentTile = 0;
-        cout << "Mode: " << (isHighRes ? "HIGH RES" : "LOW RES") << endl;
+        resetFpsCounter();
+        cout << "Mode: " << (alwaysHighRes ? "ALWAYS HIGH RES (Realtime)" : "LOW RES (Interactive)") << endl;
+        updateWindowTitle(window);
+    }
+
+    if (key == GLFW_KEY_H && action == GLFW_PRESS) {
+        if (alwaysHighRes) {
+            alwaysHighRes = false;
+            isHighRes = true;
+        } else {
+            isHighRes = !isHighRes;
+        }
+        wasHighResBeforeInteraction = false;
+        currentTile = 0;
+        resetFpsCounter();
+        cout << "Mode: " << (isHighRes ? "HIGH RES (Progressive)" : "LOW RES") << endl;
+        updateWindowTitle(window);
+    }
+
+    if (key == GLFW_KEY_V && action == GLFW_PRESS) {
+        vsyncEnabled = !vsyncEnabled;
+        glfwSwapInterval(vsyncEnabled ? 1 : 0);
+        resetFpsCounter();
+        cout << "V-Sync: " << (vsyncEnabled ? "ON" : "OFF (Uncapped FPS)") << endl;
+        updateWindowTitle(window);
     }
 
     if (key == GLFW_KEY_R && action == GLFW_PRESS) {
@@ -179,10 +317,10 @@ void key_callback(GLFWwindow* window, int key, int scancode, int action, int mod
 
     if (action == GLFW_PRESS || action == GLFW_REPEAT) {
         bool moved = false;
-        if (key == GLFW_KEY_UP)    { camera.theta0 = max(0.05f, camera.theta0 - 0.03f); moved = true; }
-        if (key == GLFW_KEY_DOWN)  { camera.theta0 = min(3.09f, camera.theta0 + 0.03f); moved = true; }
-        if (key == GLFW_KEY_RIGHT) { a = min(0.998f, a + 0.02f); moved = true; }
-        if (key == GLFW_KEY_LEFT)  { a = max(0.0f, a - 0.02f); moved = true; }
+        if (key == GLFW_KEY_UP)    { camera.theta0 = std::max(0.05f, camera.theta0 - 0.03f); moved = true; }
+        if (key == GLFW_KEY_DOWN)  { camera.theta0 = std::min(3.09f, camera.theta0 + 0.03f); moved = true; }
+        if (key == GLFW_KEY_RIGHT) { a = std::min(0.998f, a + 0.02f); moved = true; }
+        if (key == GLFW_KEY_LEFT)  { a = std::max(0.0f, a - 0.02f); moved = true; }
 
         updateWindowTitle(window);
 
@@ -200,8 +338,28 @@ void framebuffer_size_callback(GLFWwindow* window, int width, int height) {
     triggerInteractivePreview();
 }
 
-int main() {
-    glfwInit();
+int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--always-high-res") == 0 ||
+            std::strcmp(argv[i], "--highres") == 0 ||
+            std::strcmp(argv[i], "--high-res") == 0) {
+            alwaysHighRes = true;
+            isHighRes = true;
+        } else if (std::strcmp(argv[i], "--no-vsync") == 0) {
+            vsyncEnabled = false;
+        } else if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
+            printUsageAndControls(argv[0]);
+            return 0;
+        }
+    }
+
+    ensureWorkingDirectory(argc > 0 ? argv[0] : nullptr);
+    printUsageAndControls(argc > 0 ? argv[0] : nullptr);
+
+    if (!glfwInit()) {
+        cout << "Failed to initialize GLFW" << endl;
+        return -1;
+    }
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
@@ -209,15 +367,26 @@ int main() {
     glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GL_TRUE);
 #endif
 
-    GLFWwindow* window = glfwCreateWindow(1920, 1080, "Kerr Black-Hole", NULL, NULL);
+    int initialWidth = 1920;
+    int initialHeight = 1080;
+    if (GLFWmonitor* primary = glfwGetPrimaryMonitor()) {
+        int wx = 0, wy = 0, ww = 0, wh = 0;
+        glfwGetMonitorWorkarea(primary, &wx, &wy, &ww, &wh);
+        if (ww > 0 && wh > 0) {
+            initialWidth = std::min(initialWidth, std::max(640, ww - 40));
+            initialHeight = std::min(initialHeight, std::max(480, wh - 60));
+        }
+    }
+
+    GLFWwindow* window = glfwCreateWindow(initialWidth, initialHeight, "Kerr Black-Hole", NULL, NULL);
 
     if (!window) {
         glfwTerminate();
         return -1;
     }
-    updateWindowTitle(window);
 
     glfwMakeContextCurrent(window);
+    glfwSwapInterval(vsyncEnabled ? 1 : 0);
     glfwSetKeyCallback(window, key_callback);
     glfwSetMouseButtonCallback(window, mouse_button_callback);
     glfwSetCursorPosCallback(window, cursor_pos_callback);
@@ -228,6 +397,7 @@ int main() {
         cout << "Failed to initialize GLAD" << endl;
         return -1;
     }
+    updateWindowTitle(window);
 
     glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
 
@@ -270,6 +440,7 @@ int main() {
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
     lastFrameTime = glfwGetTime();
+    fpsSampleStart = lastFrameTime;
 
     while (!glfwWindowShouldClose(window)) {
         double currentTime = glfwGetTime();
@@ -285,9 +456,10 @@ int main() {
             continue;
         }
 
-        if (wasHighResBeforeInteraction && (currentTime - lastInteractionTime) > 0.3) {
+        if (!alwaysHighRes && wasHighResBeforeInteraction && (currentTime - lastInteractionTime) > 0.3) {
             isHighRes = true;
             wasHighResBeforeInteraction = false;
+            updateWindowTitle(window);
         }
 
         if (reloadShaderRequested) {
@@ -306,7 +478,7 @@ int main() {
         blackHoleShader.use();
         blackHoleShader.setFloat("u_time", (float)currentTime);
         blackHoleShader.setFloat("u_aspect", aspect);
-        blackHoleShader.setBool("u_highRes", isHighRes);
+        blackHoleShader.setBool("u_highRes", alwaysHighRes || isHighRes);
         blackHoleShader.setFloat("u_M", M);
         blackHoleShader.setFloat("u_a", a);
 
@@ -316,7 +488,13 @@ int main() {
         glBindTexture(GL_TEXTURE_CUBE_MAP, skyTexture);
         glUniform1i(glGetUniformLocation(blackHoleShader.ID, "u_skyCube"), 0);
 
-        if (isHighRes) {
+        if (alwaysHighRes) {
+            isHighRes = true;
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glViewport(0, 0, winWidth, winHeight);
+            blackHoleShader.setVec2("u_resolution", (float)winWidth, (float)winHeight);
+            screenQuad.draw();
+        } else if (isHighRes) {
             if (winWidth != highWidth || winHeight != highHeight) {
                 highWidth = winWidth;
                 highHeight = winHeight;
@@ -332,7 +510,7 @@ int main() {
             if (currentTile < TOTAL_TILES) {
                 int sliceHeight = (highHeight + TOTAL_TILES - 1) / TOTAL_TILES;
                 int yStart = currentTile * sliceHeight;
-                int actualHeight = min(sliceHeight, highHeight - yStart);
+                int actualHeight = std::min(sliceHeight, highHeight - yStart);
 
                 if (actualHeight > 0) {
                     glEnable(GL_SCISSOR_TEST);
@@ -349,7 +527,7 @@ int main() {
                               0, 0, winWidth, winHeight,
                               GL_COLOR_BUFFER_BIT, GL_NEAREST);
         } else {
-            int targetLowWidth = max(1, (int)(lowHeight * aspect));
+            int targetLowWidth = std::max(1, (int)(lowHeight * aspect));
             if (targetLowWidth != lowWidth) {
                 lowWidth = targetLowWidth;
                 glBindTexture(GL_TEXTURE_2D, lowResTexture);
@@ -370,6 +548,17 @@ int main() {
 
         glfwSwapBuffers(window);
         glfwPollEvents();
+
+        fpsFrameCount++;
+        double afterSwap = glfwGetTime();
+        double fpsElapsed = afterSwap - fpsSampleStart;
+        if (fpsElapsed >= 0.25) {
+            currentFps = fpsFrameCount / fpsElapsed;
+            currentFrameMs = 1000.0 / std::max(currentFps, 1e-6);
+            fpsFrameCount = 0;
+            fpsSampleStart = afterSwap;
+            updateWindowTitle(window);
+        }
     }
 
     glDeleteFramebuffers(1, &fbo);
