@@ -3,6 +3,8 @@
 #include <iostream>
 #include <algorithm>
 #include <string>
+#include <cmath>
+#include <cstdio>
 
 #include "Shaders.h"
 #include "ScreenQuad.h"
@@ -124,6 +126,14 @@ void scroll_callback(GLFWwindow* window, double xoffset, double yoffset) {
     triggerInteractivePreview();
 }
 
+void updateWindowTitle(GLFWwindow* window) {
+    float r_horizon = M + std::sqrt(std::max(0.0f, M * M - a * a));
+    const char* zone = (camera.r0 <= r_horizon) ? " [INSIDE HORIZON]" : "";
+    char titleBuffer[128];
+    snprintf(titleBuffer, sizeof(titleBuffer), "Kerr Black-Hole | a = %.3f | r0 = %.2f%s", a, camera.r0, zone);
+    glfwSetWindowTitle(window, titleBuffer);
+}
+
 // Smooth continuous 3D movement (called every frame inside while loop)
 void processContinuousMovement(GLFWwindow* window, float deltaTime) {
     float forward = 0.0f, right = 0.0f, up = 0.0f;
@@ -139,6 +149,7 @@ void processContinuousMovement(GLFWwindow* window, float deltaTime) {
 
     if (forward != 0.0f || right != 0.0f || up != 0.0f) {
         camera.move3D(forward, right, up, moveSpeed);
+        updateWindowTitle(window);
         triggerInteractivePreview();
     }
 }
@@ -173,9 +184,7 @@ void key_callback(GLFWwindow* window, int key, int scancode, int action, int mod
         if (key == GLFW_KEY_RIGHT) { a = min(0.998f, a + 0.02f); moved = true; }
         if (key == GLFW_KEY_LEFT)  { a = max(0.0f, a - 0.02f); moved = true; }
 
-        char titleBuffer[128];
-        snprintf(titleBuffer, sizeof(titleBuffer), "Kerr Black-Hole | a = %.3f | r0 = %.1f", a, camera.r0);
-        glfwSetWindowTitle(window, titleBuffer);
+        updateWindowTitle(window);
 
         if (moved) {
             triggerInteractivePreview();
@@ -200,13 +209,13 @@ int main() {
     glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GL_TRUE);
 #endif
 
-    std::string title = "Kerr Black-Hole Simulation | a = " + std::to_string(a);
-    GLFWwindow* window = glfwCreateWindow(1920, 1080, title.c_str(), NULL, NULL);
+    GLFWwindow* window = glfwCreateWindow(1920, 1080, "Kerr Black-Hole", NULL, NULL);
 
     if (!window) {
         glfwTerminate();
         return -1;
     }
+    updateWindowTitle(window);
 
     glfwMakeContextCurrent(window);
     glfwSetKeyCallback(window, key_callback);
