@@ -1,0 +1,16 @@
+build-linux/
+build-macos/
+build-windows/
+build-android/
+build-win/
+build/
+CrossPlatformApp
+CrossPlatformApp.exe
+CrossPlatformApp.apk
+CrossPlatformApp.apk.idsig
+*.o
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
