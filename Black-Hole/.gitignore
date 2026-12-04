@@ -1,8 +1,12 @@
+build-linux/
+build-macos/
+build-windows/
+build-android/
 build-win/
 build/
-build-android/
 Black_Hole
 Black_Hole.exe
+Black_Hole.apk
 Black_Hole.apk.idsig
 *.o
 *.obj

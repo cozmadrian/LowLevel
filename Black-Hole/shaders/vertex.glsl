@@ -1,4 +1,6 @@
-#version 330 core
+#version 300 es
+precision highp float;
+
 layout (location = 0) in vec2 a_pos; // Matches glVertexAttribPointer(0, ...) in ScreenQuad
 
 out vec2 v_uv;

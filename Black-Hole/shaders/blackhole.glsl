@@ -1,4 +1,8 @@
-#version 330 core
+#version 300 es
+precision highp float;
+precision highp int;
+precision highp samplerCube;
+
 out vec4 FragColor;
 
 // Screen & Render Uniforms (sent from main.cc)
