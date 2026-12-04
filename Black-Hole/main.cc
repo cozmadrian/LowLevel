@@ -499,7 +499,8 @@ static int32_t handleAndroidInput(struct android_app* app, AInputEvent* event) {
                     float midDx = midX - engine->lastMidX;
                     float midDy = midY - engine->lastMidY;
                     if (std::fabs(midDx) > 0.1f || std::fabs(midDy) > 0.1f) {
-                        camera.move3D(midDy * 0.02f, -midDx * 0.02f, 0.0f, 1.0f);
+                        float distScale = std::clamp(camera.r0 / 12.0f, 0.20f, 1.0f);
+                        camera.move3D(midDy * 0.02f * distScale, -midDx * 0.02f * distScale, 0.0f, 1.0f);
                     }
                     triggerInteractivePreview();
                 }
@@ -643,7 +644,8 @@ void scroll_callback(GLFWwindow* window, double xoffset, double yoffset) {
 // Smooth continuous 3D movement (called every frame inside while loop)
 void processContinuousMovement(GLFWwindow* window, float deltaTime) {
     float forward = 0.0f, right = 0.0f, up = 0.0f;
-    float moveSpeed = 10.0f * deltaTime;
+    float distScale = std::clamp(camera.r0 / 12.0f, 0.20f, 1.0f);
+    float moveSpeed = 10.0f * distScale * std::min(deltaTime, 0.05f);
 
     if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS) forward += 1.0f;
     if (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS) forward -= 1.0f;
@@ -738,6 +740,7 @@ int main() {
 
     {
         BlackHoleRenderer renderer;
+        lastFrameTime = getAppTimeSeconds();
 
         while (!glfwWindowShouldClose(window)) {
             double currentTime = getAppTimeSeconds();

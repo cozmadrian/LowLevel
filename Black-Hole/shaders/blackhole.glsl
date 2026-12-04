@@ -55,15 +55,26 @@ float Delta(float r, float a, float M) {
     return r * r - 2.0 * M * r + a * a;
 }
 
-// Singularity-free geodesic equations of motion in Mino time
+// Ingoing-Kerr azimuthal frame-dragging rate (regular across r_horizon when vr >= 0 and P > 0)
+float compute_Omega_ing(float r, float vr, float a, float M, ConstantsOfMotion c) {
+    float r2_a2 = r * r + a * a;
+    float P = c.E * r2_a2 - a * c.Lz;
+    if (vr >= 0.0 && P > 0.0) {
+        return (a * c.K) / max(P + vr, 1e-5) - a * c.E;
+    }
+    float delta = Delta(r, a, M);
+    float safe_delta = (delta >= 0.0) ? max(delta, 1e-5) : min(delta, -1e-5);
+    return (a * (P - vr)) / safe_delta - a * c.E;
+}
+
+// Singularity-free geodesic equations of motion in Mino time (Ingoing Kerr coordinates)
 State F(State Y, float a, float M, ConstantsOfMotion c) {
     float r = Y.rv.x;
     float vr = Y.rv.y;
     float r2_a2 = r * r + a * a;
 
-    float delta = Delta(r, a, M);
     float P = c.E * r2_a2 - a * c.Lz;
-    float Omega_f = (a * P) / delta - a * c.E;
+    float Omega_ing = compute_Omega_ing(r, vr, a, M, c);
 
     float w2 = dot(Y.w, Y.w);
     float a2E2_nz = (a * a * c.E * c.E) * Y.n.z;
@@ -74,8 +85,8 @@ State F(State Y, float a, float M, ConstantsOfMotion c) {
     State dY;
     dY.rv.x = vr;
     dY.rv.y = 2.0 * c.E * r * P - (r - M) * c.K;
-    dY.n = Y.w + Omega_f * zCrossN;
-    dY.w = -w2 * Y.n + Omega_f * zCrossW + a2E2_nz * (vec3(0.0, 0.0, 1.0) - Y.n.z * Y.n);
+    dY.n = Y.w + Omega_ing * zCrossN;
+    dY.w = -w2 * Y.n + Omega_ing * zCrossW + a2E2_nz * (vec3(0.0, 0.0, 1.0) - Y.n.z * Y.n);
     return dY;
 }
 
@@ -104,8 +115,8 @@ State step_rk4(State Y, float h, float a, float M, ConstantsOfMotion c) {
     return nextY;
 }
 
-// Initialize ray state and Carter constants
-void init_ray(float x, float y, out State Y0, out ConstantsOfMotion c) {
+// Initialize ray state and Carter constants (smooth FIDO -> Doran infalling frame transition)
+void init_ray(float x, float y, float r_horizon, out State Y0, out ConstantsOfMotion c, out bool validRay) {
     vec3 rayCam = normalize(vec3(x, y, u_d));
     vec3 nF = rayCam.x * u_camRight + rayCam.y * u_camUp + rayCam.z * u_camForward;
 
@@ -115,36 +126,68 @@ void init_ray(float x, float y, out State Y0, out ConstantsOfMotion c) {
 
     float sqrt_Sigma0 = sqrt(u_cam_Sigma0);
     float sqrt_A0 = sqrt(u_cam_A0);
+    float r2_a2 = u_cam_r0 * u_cam_r0 + u_a * u_a;
 
-    float omega0 = (2.0 * u_M * u_a * u_cam_r0) / u_cam_A0;
+    // Smoothly boost from stationary FIDO outside into regular Doran infalling observer near & inside horizon
+    float xi0 = sqrt(max(0.0, 2.0 * u_M * u_cam_r0 * r2_a2));
+    float beta_D = xi0 / max(sqrt_A0, 1e-6);
+    float s_infall = (u_cam_r0 <= 1.15 * r_horizon || u_cam_Delta0 <= 0.0)
+        ? 1.0
+        : 1.0 - smoothstep(1.15 * r_horizon, 2.2 * r_horizon, u_cam_r0);
+    float beta = s_infall * beta_D;
+    float ag = (s_infall >= 1.0)
+        ? 1.0
+        : sqrt(max(0.0, u_cam_Sigma0 * u_cam_Delta0) / max(u_cam_A0 * (1.0 - beta * beta), 1e-6));
+
+    float omega0 = (2.0 * u_M * u_a * u_cam_r0) / max(u_cam_A0, 1e-6);
     c.Lz = (sqrt_A0 * u_cam_sin_t0 * nphi) / sqrt_Sigma0;
-    c.E = sqrt((u_cam_Sigma0 * u_cam_Delta0) / u_cam_A0) - omega0 * c.Lz;
+    c.E = ag * (1.0 + beta * nr) + omega0 * c.Lz;
 
     float vtheta0 = sqrt_Sigma0 * ntheta;
-    float polar_term = (abs(c.Lz) > 1e-7) ? (c.Lz * c.Lz) / u_cam_sin2_t0 : 0.0;
+    float vr0 = ag * (beta + nr) * sqrt_A0;
+
+    // Pole-safe angular term: Lz^2 / sin^2(theta0) == (A0 * nphi^2) / Sigma0
+    float polar_term = (u_cam_A0 * nphi * nphi) / u_cam_Sigma0;
     c.Q = (vtheta0 * vtheta0) + u_cam_cos2_t0 * (polar_term - u_a * u_a * c.E * c.E);
 
-    float P0 = c.E * (u_cam_r0 * u_cam_r0 + u_a * u_a) - u_a * c.Lz;
     float Lz_aE = c.Lz - u_a * c.E;
     c.K = c.Q + Lz_aE * Lz_aE;
-    float R0 = P0 * P0 - u_cam_Delta0 * c.K;
-
-    float vr0 = sign(nr) * sqrt(max(0.0, R0));
 
     float sin_p0 = sin(u_cam_phi0);
     float cos_p0 = cos(u_cam_phi0);
     vec3 e_r0     = vec3(u_cam_sin_t0 * cos_p0, u_cam_sin_t0 * sin_p0, u_cam_cos_t0);
     vec3 e_theta0 = vec3(u_cam_cos_t0 * cos_p0, u_cam_cos_t0 * sin_p0, -u_cam_sin_t0);
     vec3 e_phi0   = vec3(-sin_p0, cos_p0, 0.0);
-    float w_phi0  = c.Lz / max(u_cam_sin_t0, 1e-4);
+    float w_phi0  = (sqrt_A0 * nphi) / sqrt_Sigma0;
+    vec3 w0       = vtheta0 * e_theta0 + w_phi0 * e_phi0;
+
+    // Trapped inside ergosphere (E <= 0) or past white-hole horizon cannot reach external universe
+    validRay = (c.E > 1e-4);
+    if (validRay && u_cam_r0 <= r_horizon * 1.002) {
+        float P_rp = c.E * (r_horizon * r_horizon + u_a * u_a) - u_a * c.Lz;
+        if (P_rp <= 0.0 || vr0 <= 0.0) {
+            validRay = false;
+        }
+    }
+
+    if (validRay) {
+        // Normalize Mino-time parameterization by c.E so radial & angular steps remain well-scaled near r_horizon
+        float invE = 1.0 / c.E;
+        c.E = 1.0;
+        c.Lz *= invE;
+        c.Q *= invE * invE;
+        c.K *= invE * invE;
+        vr0 *= invE;
+        w0 *= invE;
+    }
 
     Y0.rv = vec2(u_cam_r0, vr0);
     Y0.n  = e_r0;
-    Y0.w  = vtheta0 * e_theta0 + w_phi0 * e_phi0;
+    Y0.w  = w0;
 }
 
-// Stabilized geodesic ray integration with asymptotic 1/r Mino-time step bound
-void trace_ray(State Y0, ConstantsOfMotion c,
+// Stabilized geodesic ray integration across and outside the event horizon
+void trace_ray(State Y0, ConstantsOfMotion c, float r_horizon,
                out bool escaped, out vec3 escapeDir,
                out vec3 accumColor, out float transmittance) {
     State Y = Y0;
@@ -153,7 +196,6 @@ void trace_ray(State Y0, ConstantsOfMotion c,
     accumColor = vec3(0.0);
     transmittance = 1.0;
 
-    float r_horizon = u_M + sqrt(max(0.0, u_M * u_M - u_a * u_a));
     float r_disk_in = 3.8 * u_M;
     float r_disk_out = 13.5 * u_M;
 
@@ -162,18 +204,23 @@ void trace_ray(State Y0, ConstantsOfMotion c,
 
     float base_h  = u_highRes ? 0.010 : 0.018;
     float far_rel = u_highRes ? 0.035 : 0.060;
-    int max_steps = u_highRes ? 2500 : 1200;
+    float ang_rel = u_highRes ? 0.035 : 0.060;
+    int max_steps = u_highRes ? 3000 : 1500;
     float M_scale = max(u_M, 0.05);
 
     for (int i = 0; i < max_steps; i++) {
         State prevY = Y;
         float prev_r = Y.rv.x;
 
-        // Bound Mino-time step by ~1/r at large r so dr/r stays bounded and RK4 stays stable
-        float r_safe = max(prev_r, r_horizon + 0.05 * M_scale);
-        float step_near = base_h * clamp((r_safe - r_horizon) / (5.0 * M_scale), 0.02, 1.0);
-        float step_far  = far_rel / max(r_safe * max(abs(c.E), 0.1), 1.0);
-        float step = min(step_near, step_far);
+        // Adaptive Mino-time step bounded by local angular rate, radial rate, and disk precision
+        float Omega_cur = compute_Omega_ing(prev_r, Y.rv.y, u_a, u_M, c);
+        float angSpeed  = length(Y.w) + abs(Omega_cur);
+        float step_ang  = ang_rel / max(angSpeed, 0.5);
+        float step_rad  = far_rel * max(prev_r, M_scale) / max(abs(Y.rv.y), 0.5);
+        float step_disk = (prev_r < r_disk_out * 1.2)
+            ? (base_h * max(prev_r / (4.0 * M_scale), 0.15))
+            : 1.0;
+        float step = min(step_ang, min(step_rad, step_disk));
 
         Y = step_rk4(Y, step, u_a, u_M, c);
 
@@ -188,14 +235,17 @@ void trace_ray(State Y0, ConstantsOfMotion c,
             break;
         }
 
-        // Event Horizon capture
-        if (r <= r_horizon * 1.02) {
+        // Capture inward-moving rays at horizon (outgoing rays from inside the horizon continue outward)
+        if (r <= r_horizon * 1.002 && Y.rv.y <= 0.0) {
+            break;
+        }
+        if (r <= 0.25 * r_horizon) {
             break;
         }
 
         // Equatorial plane crossing (n.z == 0) -> Accretion Disk
-        if (i > 0 && abs(r - prev_r) < 2.0 * u_M) {
-            if (prevY.n.z * Y.n.z <= 0.0) {
+        if (abs(r - prev_r) < 2.0 * u_M) {
+            if ((prevY.n.z > 0.0 && Y.n.z <= 0.0) || (prevY.n.z < 0.0 && Y.n.z >= 0.0)) {
                 float d1 = abs(prevY.n.z);
                 float d2 = abs(Y.n.z);
                 float t_cross = d1 / (d1 + d2 + 1e-7);
@@ -257,8 +307,8 @@ void trace_ray(State Y0, ConstantsOfMotion c,
 
             float delta = Delta(r, u_a, u_M);
             float P = c.E * (r * r + u_a * u_a) - u_a * c.Lz;
-            float Omega_f = (u_a * P) / delta - u_a * c.E;
-            vec3 dn = Y.w + Omega_f * vec3(-Y.n.y, Y.n.x, 0.0);
+            float Omega_BL = (u_a * P) / delta - u_a * c.E;
+            vec3 dn = Y.w + Omega_BL * vec3(-Y.n.y, Y.n.x, 0.0);
 
             escapeDir = normalize(Y.rv.y * Y.n + r * dn);
             escaped = true;
@@ -274,35 +324,33 @@ void main() {
     float x = uv.x * u_fov * u_aspect;
     float y = uv.y * u_fov;
 
+    float r_horizon = u_M + sqrt(max(0.0, u_M * u_M - u_a * u_a));
+
     State Y0;
     ConstantsOfMotion c;
-    init_ray(x, y, Y0, c);
+    bool validRay = false;
+    init_ray(x, y, r_horizon, Y0, c, validRay);
 
     bool escaped = false;
     vec3 escapeDir = vec3(0.0, 0.0, 1.0);
     vec3 accumColor = vec3(0.0);
     float transmittance = 1.0;
 
-    trace_ray(Y0, c, escaped, escapeDir, accumColor, transmittance);
+    if (validRay) {
+        trace_ray(Y0, c, r_horizon, escaped, escapeDir, accumColor, transmittance);
+    }
 
-    // Clamp mipmap gradient so strong Einstein lensing stays razor-sharp instead of blurring
+    // Use explicit scalar LOD instead of textureGrad(samplerCube) to keep lensed stars sharp without driver seam artifacts
     vec3 d = normalize(escapeDir);
     vec3 ddx = dFdx(d);
     vec3 ddy = dFdy(d);
-    float maxGrad = 0.0018;
-    float lenX = length(ddx);
-    float lenY = length(ddy);
-    if (!escaped) {
-        ddx = vec3(0.0);
-        ddy = vec3(0.0);
-    } else {
-        if (lenX > maxGrad) ddx *= (maxGrad / lenX);
-        if (lenY > maxGrad) ddy *= (maxGrad / lenY);
-    }
+    float gradLen = max(length(ddx), length(ddy));
+    float maxLod = u_highRes ? 0.85 : 1.4;
+    float lod = clamp(log2(max(gradLen * 1024.0, 1.0)), 0.0, maxLod);
 
     vec3 color = accumColor;
     if (escaped) {
-        vec3 sky = textureGrad(u_skyCube, d, ddx, ddy).rgb;
+        vec3 sky = textureLod(u_skyCube, d, lod).rgb;
         sky = pow(max(sky, vec3(1e-6)), vec3(0.80)) * 1.15;
         color += transmittance * sky;
     }
