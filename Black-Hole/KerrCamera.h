@@ -77,8 +77,14 @@ public:
 
         // Convert updated 3D Cartesian position back to Boyer-Lindquist spherical coordinates
         float newR = std::sqrt(pos.x * pos.x + pos.y * pos.y + pos.z * pos.z);
-        r0 = std::clamp(newR, 2.5f, 80.0f);
-        theta0 = std::clamp(std::acos(std::clamp(pos.z / r0, -1.0f, 1.0f)), 0.05f, 3.09f);
+        // Prevent a single movement step from crossing through r = 0 or going too close to the ring singularity
+        if (newR < 1.2f || dot(pos, e_r) <= 0.0f) {
+            Vec3 fallback = normalize((newR > 1e-6f && dot(pos, e_r) > 0.0f) ? pos : e_r);
+            pos = fallback * 1.2f;
+            newR = 1.2f;
+        }
+        r0 = std::clamp(newR, 1.2f, 80.0f);
+        theta0 = std::clamp(std::acos(std::clamp(pos.z / std::max(newR, 1e-6f), -1.0f, 1.0f)), 0.05f, 3.09f);
         phi0 = std::atan2(pos.y, pos.x);
     }
 

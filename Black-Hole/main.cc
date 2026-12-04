@@ -127,7 +127,8 @@ void scroll_callback(GLFWwindow* window, double xoffset, double yoffset) {
 // Smooth continuous 3D movement (called every frame inside while loop)
 void processContinuousMovement(GLFWwindow* window, float deltaTime) {
     float forward = 0.0f, right = 0.0f, up = 0.0f;
-    float moveSpeed = 10.0f * deltaTime;
+    float distScale = std::clamp(camera.r0 / 12.0f, 0.20f, 1.0f);
+    float moveSpeed = 10.0f * distScale * std::min(deltaTime, 0.05f);
 
     if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS) forward += 1.0f;
     if (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS) forward -= 1.0f;
@@ -258,6 +259,8 @@ int main() {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, highResTexture, 0);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+    lastFrameTime = glfwGetTime();
 
     while (!glfwWindowShouldClose(window)) {
         double currentTime = glfwGetTime();
