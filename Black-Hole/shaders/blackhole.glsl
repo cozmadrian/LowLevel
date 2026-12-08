@@ -98,6 +98,23 @@ State addState(State a, State b, float scale) {
     return res;
 }
 
+// 2D hash for ray jittering (eliminates volumetric slicing/stripes)
+float hash12(vec2 p) {
+    vec3 p3  = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+// ACES Filmic Tone Mapping for luminous HDR glow
+vec3 aces(vec3 x) {
+    float a = 2.51;
+    float b = 0.03;
+    float c = 2.43;
+    float d = 0.59;
+    float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
 // 4th Order Runge-Kutta integrator
 State step_rk4(State Y, float h, float a, float M, ConstantsOfMotion c) {
     float h2 = 0.5 * h;
@@ -186,6 +203,38 @@ void init_ray(float x, float y, float r_horizon, out State Y0, out ConstantsOfMo
     Y0.w  = w0;
 }
 
+// Some practical functions for adding cloud like behaviour to the dsk
+// Hash rapide sans texture
+float hash(vec3 p) {
+    p = fract(p * 0.3183099 + 0.1);
+    p *= 17.0;
+    return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+}
+
+// 3D noise
+float noise3D(vec3 x) {
+    vec3 i = floor(x);
+    vec3 f = fract(x);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(mix(hash(i + vec3(0,0,0)), hash(i + vec3(1,0,0)), f.x),
+                   mix(hash(i + vec3(0,1,0)), hash(i + vec3(1,1,0)), f.x), f.y),
+               mix(mix(hash(i + vec3(0,0,1)), hash(i + vec3(1,0,1)), f.x),
+                   mix(hash(i + vec3(0,1,1)), hash(i + vec3(1,1,1)), f.x), f.y), f.z);
+}
+
+// FBM (Fractal Brownian Motion) pour les volutes et particules
+float fbm(vec3 p) {
+    float v = 0.0;
+    float a = 0.5;
+    vec3 shift = vec3(100.0);
+    for (int i = 0; i < 5; ++i) { // 5 octaves pour le grain fin (particules)
+        v += a * noise3D(p);
+        p = p * 2.04 + shift;
+        a *= 0.52; // Persistance élevée pour accentuer les micro-détails
+    }
+    return v;
+}
+
 // Stabilized geodesic ray integration across and outside the event horizon
 void trace_ray(State Y0, ConstantsOfMotion c, float r_horizon,
                out bool escaped, out vec3 escapeDir,
@@ -207,7 +256,8 @@ void trace_ray(State Y0, ConstantsOfMotion c, float r_horizon,
     float ang_rel = u_highRes ? 0.035 : 0.060;
     int max_steps = u_highRes ? 3000 : 1500;
     float M_scale = max(u_M, 0.05);
-
+	float jitter = hash12(gl_FragCoord.xy + fract(u_time) * 100.0);
+	
     for (int i = 0; i < max_steps; i++) {
         State prevY = Y;
         float prev_r = Y.rv.x;
@@ -221,6 +271,16 @@ void trace_ray(State Y0, ConstantsOfMotion c, float r_horizon,
             ? (base_h * max(prev_r / (4.0 * M_scale), 0.15))
             : 1.0;
         float step = min(step_ang, min(step_rad, step_disk));
+		
+		// 1. Force a strictly bounded step whenever inside the disk's bounding cylinder
+        // Eliminates vertical stripes on the outer wings
+        if (prev_r < r_disk_out * 1.15 && abs(Y.n.z) < 0.35 * u_M) {
+            step = min(step, u_highRes ? 0.0015 : 0.0025);
+        }
+        // Full [0, 1] jitter combined with fine step eliminates slicing completely
+        if (i == 0) {
+            step *= jitter;
+        }
 
         Y = step_rk4(Y, step, u_a, u_M, c);
 
@@ -243,57 +303,97 @@ void trace_ray(State Y0, ConstantsOfMotion c, float r_horizon,
             break;
         }
 
-        // Equatorial plane crossing (n.z == 0) -> Accretion Disk
-        if (abs(r - prev_r) < 2.0 * u_M) {
-            if ((prevY.n.z > 0.0 && Y.n.z <= 0.0) || (prevY.n.z < 0.0 && Y.n.z >= 0.0)) {
-                float d1 = abs(prevY.n.z);
-                float d2 = abs(Y.n.z);
-                float t_cross = d1 / (d1 + d2 + 1e-7);
-                float r_cross = mix(prev_r, r, t_cross);
+        // --- Volumetric Accretion Disk Sampling (Flat & Streaked) ---
+        // --- Gargantua Razor-Thin Silky Ribbons & Torn Outer Wings ---
+        float height = abs(Y.n.z);
+        float disk_half_height = 0.022 * u_M * smoothstep(r_disk_in, r_disk_in + 1.0 * u_M, r);
+        disk_half_height = max(disk_half_height, 0.008 * u_M);
 
-                if (r_disk_in <= r_cross && r_cross <= r_disk_out) {
-                    vec3 n_cross = normalize(mix(prevY.n, Y.n, t_cross));
-                    float phi_cross = atan(n_cross.y, n_cross.x) - u_time * 0.15;
+        if (r_disk_in <= r && r <= r_disk_out && height < disk_half_height) {
+            float sqrtM = sqrt(u_M);
+            float Omega = sqrtM / (pow(r, 1.5) + u_a * sqrtM);
+            
+            float raw_phi = atan(Y.n.y, Y.n.x);
+            float spiral_twist = log(max(r / u_M, 0.1)) * 4.5;
+            float phi = raw_phi - u_time * Omega * 14.0 + spiral_twist;
 
-                    float sqrtM = sqrt(u_M);
-                    float Omega = sqrtM / (pow(r_cross, 1.5) + u_a * sqrtM);
+            // Strong azimuthal stretching (0.65) + high radial FBM frequency (28.0)
+            // Turns round clouds into long, irregular silky orbital streaks without sine-wave artifacts
+            vec3 noiseCoord = vec3(
+                cos(phi) * 0.65,
+                sin(phi) * 0.65,
+                r * 28.0 / u_M
+            );
+            noiseCoord.xy += vec2(cos(raw_phi), sin(raw_phi)) * (r * 1.8 / u_M);
+            noiseCoord.z += Y.n.z * 16.0 / u_M;
 
-                    float inv_ut2 = 1.0 - (2.0 * u_M) / r_cross
-                                  + (4.0 * u_a * u_M * Omega) / r_cross
-                                  - (r_cross * r_cross + u_a * u_a + (2.0 * u_a * u_a * u_M) / r_cross) * Omega * Omega;
-                    float ut = inversesqrt(max(inv_ut2, 1e-4));
+            // Domain Warping for organic bends and torn outer tendrils
+            vec3 q = vec3(
+                fbm(noiseCoord * 0.8),
+                fbm(noiseCoord * 0.8 + vec3(5.2, 1.3, 2.8)),
+                fbm(noiseCoord * 0.8 + vec3(1.7, 9.2, 4.1))
+            );
+            float main_cloud = fbm(noiseCoord + 1.45 * q);
 
-                    float g = 1.0 / (ut * (1.0 - Omega * (c.Lz / max(c.E, 1e-5))));
-                    g = clamp(g, 0.35, 2.2);
+            // Second stretched FBM layer for fine irregular plasma lanes (no periodic sine)
+            vec3 laneCoord = vec3(
+                cos(phi) * 0.45,
+                sin(phi) * 0.45,
+                r * 65.0 / u_M + main_cloud * 4.5
+            );
+            float fine_lanes = fbm(laneCoord);
 
-                    float beaming = pow(g, 3.0);
+            float cloud = mix(main_cloud, fine_lanes, 0.55);
 
-                    float inner_fade = smoothstep(r_disk_in, r_disk_in + 0.5 * u_M, r_cross);
-                    float outer_fade = 1.0 - smoothstep(r_disk_out - 1.5 * u_M, r_disk_out, r_cross);
-                    float edge_mask = inner_fade * outer_fade;
+            // Torn, wispy outer boundary (matches the ragged edges in reference image)
+            float edge_factor = (r - r_disk_in) / (r_disk_out - r_disk_in);
+            float irregular_outer = 1.0 - smoothstep(0.45, 0.98, edge_factor + (main_cloud - 0.5) * 0.65);
+            float inner_fade = smoothstep(r_disk_in, r_disk_in + 0.20 * u_M, r);
 
-                    float rings = 0.65 + 0.35 * sin(r_cross * 3.5 + sin(phi_cross * 2.0) * 1.5);
-                    float radial_grad = 1.0 - (r_cross - r_disk_in) / (r_disk_out - r_disk_in);
-                    float baseIntensity = radial_grad * rings * edge_mask * beaming;
+            // Sharper density falloff so individual streaks remain distinct instead of mushy
+            float density = smoothstep(0.22, 0.82, cloud) * 2.8;
 
-                    vec3 hotBlue  = vec3(0.75, 0.88, 1.0);
-                    vec3 warmGold = vec3(1.0,  0.55, 0.15);
-                    vec3 coolRed  = vec3(0.65, 0.12, 0.02);
+            float vertical_fade = exp(-(height * height) / (0.26 * disk_half_height * disk_half_height));
+            density *= vertical_fade * inner_fade * irregular_outer;
 
-                    vec3 baseColor = (g > 1.0)
-                        ? mix(warmGold, hotBlue, clamp((g - 1.0) * 1.2, 0.0, 1.0))
-                        : mix(coolRed, warmGold, clamp((g - 0.4) / 0.6, 0.0, 1.0));
+            if (density > 0.001) {
+                float inv_ut2 = 1.0 - (2.0 * u_M) / r
+                              + (4.0 * u_a * u_M * Omega) / r
+                              - (r * r + u_a * u_a + (2.0 * u_a * u_a * u_M) / r) * Omega * Omega;
+                float ut = inversesqrt(max(inv_ut2, 1e-4));
 
-                    vec3 diskColor = baseColor * baseIntensity * 1.4;
+                float g = 1.0 / (ut * (1.0 - Omega * (c.Lz / max(c.E, 1e-5))));
+                g = clamp(g, 0.88, 1.22);
+                float beaming = pow(g, 1.05);
 
-                    accumColor += transmittance * diskColor;
-                    transmittance *= (1.0 - edge_mask);
-                    if (transmittance < 0.01) {
-                        break;
-                    }
+                // Subtle color gradient: Soft Ivory core -> Dusty Rose-Peach -> Warm Copper outer wisps
+                float radial_grad = pow(1.0 - edge_factor, 1.9);
+                float heat = clamp(radial_grad * 1.25 + fine_lanes * 0.45, 0.0, 1.35);
+
+                vec3 coreWhite   = vec3(1.00, 0.97, 0.96);
+                vec3 warmPeach   = vec3(0.94, 0.72, 0.62);
+                vec3 outerCopper = vec3(0.60, 0.32, 0.22);
+
+                vec3 baseColor = (heat > 0.48)
+                    ? mix(warmPeach, coreWhite, clamp((heat - 0.48) / 0.52, 0.0, 1.0))
+                    : mix(outerCopper, warmPeach, clamp(heat / 0.48, 0.0, 1.0));
+
+                float step_ds = length(Y.n - prevY.n);
+                float sigma = density * 8.5;
+                float step_transmittance = exp(-sigma * step_ds);
+
+                // Reduced emission (14.5 instead of 28.0) prevents white clipping so streak details stay visible
+                vec3 emission = baseColor * (radial_grad * 2.2 + 0.16) * beaming * density * 14.5;
+
+                accumColor += transmittance * emission * step_ds;
+                transmittance *= step_transmittance;
+
+                if (transmittance < 0.01) {
+                    break;
                 }
             }
         }
+
 
         // Escape to asymptotic celestial sphere (interpolated to exact r_escape)
         if (r > r_escape) {
@@ -330,7 +430,7 @@ void main() {
     ConstantsOfMotion c;
     bool validRay = false;
     init_ray(x, y, r_horizon, Y0, c, validRay);
-
+	
     bool escaped = false;
     vec3 escapeDir = vec3(0.0, 0.0, 1.0);
     vec3 accumColor = vec3(0.0);
@@ -351,9 +451,11 @@ void main() {
     vec3 color = accumColor;
     if (escaped) {
         vec3 sky = textureLod(u_skyCube, d, lod).rgb;
-        sky = pow(max(sky, vec3(1e-6)), vec3(0.80)) * 1.15;
+        // Crushes nebula haze while keeping sharp pinpoint stars
+        sky = pow(max(sky, vec3(1e-6)), vec3(2.2)) * 0.18;
         color += transmittance * sky;
     }
 
-    FragColor = vec4(clamp(color, 0.0, 1.0), 1.0);
+    // Output raw HDR color (tone mapping & bloom happen in postprocess.glsl)
+    FragColor = vec4(color, 1.0);
 }

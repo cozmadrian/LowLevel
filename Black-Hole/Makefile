@@ -331,12 +331,13 @@ $(ANDROID_KEYSTORE):
 		-alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
 		-dname "CN=Android Debug,O=Android,C=US"
 
+ANDROID_SHADER_FILES = $(wildcard shaders/*.glsl)
 ANDROID_SKYBOX_FILES = $(wildcard assets/skybox_milkyway/*.jpg assets/skybox_starmap/*.jpg)
 
-$(ANDROID_APK_OUT): $(ANDROID_SO_FILES) $(ANDROID_KEYSTORE) android/AndroidManifest.xml android/res/values/strings.xml shaders/vertex.glsl shaders/blackhole.glsl $(ANDROID_SKYBOX_FILES)
+$(ANDROID_APK_OUT): $(ANDROID_SO_FILES) $(ANDROID_KEYSTORE) android/AndroidManifest.xml android/res/values/strings.xml $(ANDROID_SHADER_FILES) $(ANDROID_SKYBOX_FILES)
 	@rm -rf $(ANDROID_BUILD_DIR)/apk_assets $(ANDROID_BUILD_DIR)/res.zip $(ANDROID_BUILD_DIR)/unaligned.apk $(ANDROID_BUILD_DIR)/aligned.apk
 	@mkdir -p $(ANDROID_BUILD_DIR)/apk_assets/shaders $(ANDROID_BUILD_DIR)/apk_assets/assets/skybox_milkyway $(ANDROID_BUILD_DIR)/apk_assets/assets/skybox_starmap
-	@cp shaders/vertex.glsl shaders/blackhole.glsl $(ANDROID_BUILD_DIR)/apk_assets/shaders/
+	@cp shaders/*.glsl $(ANDROID_BUILD_DIR)/apk_assets/shaders/
 	@cp assets/skybox_milkyway/*.jpg $(ANDROID_BUILD_DIR)/apk_assets/assets/skybox_milkyway/
 	@cp assets/skybox_starmap/*.jpg $(ANDROID_BUILD_DIR)/apk_assets/assets/skybox_starmap/
 	$(AAPT2) compile --dir android/res -o $(ANDROID_BUILD_DIR)/res.zip

@@ -168,46 +168,89 @@ static bool loadSkyCubemap(unsigned int cubemapTex, const std::string& folder) {
 
 struct BlackHoleRenderer {
     Shader blackHoleShader;
+    Shader blurShader;
+    Shader postShader;
     ScreenQuad screenQuad;
+
     unsigned int skyTexture = 0;
+
+    // HDR Scene FBOs (GL_RGBA16F preserves values > 1.0 for bloom)
     unsigned int fbo = 0;
     unsigned int lowResTexture = 0;
     unsigned int highResFbo = 0;
     unsigned int highResTexture = 0;
+    unsigned int realtimeFbo = 0;
+    unsigned int realtimeTexture = 0;
+
+    // Quarter-resolution Ping-Pong FBOs for fast wide Gaussian Bloom
+    unsigned int pingpongFBO[2] = {0, 0};
+    unsigned int pingpongColorbuffers[2] = {0, 0};
+    int bloomWidth = 0;
+    int bloomHeight = 0;
+
     int lowWidth = 120;
     int lowHeight = 220;
     int highWidth = 800;
     int highHeight = 800;
+    int rtWidth = 800;
+    int rtHeight = 800;
+
+    static void allocHDRTexture(unsigned int& tex, int w, int h, GLint filter) {
+        if (!tex) glGenTextures(1, &tex);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_R11F_G11F_B10F, w, h, 0, GL_RGB, GL_FLOAT, NULL);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
+
+    void resizeBloomBuffers(int winWidth, int winHeight) {
+        int targetW = std::max(1, winWidth / 4);
+        int targetH = std::max(1, winHeight / 4);
+        if (targetW == bloomWidth && targetH == bloomHeight) return;
+
+        bloomWidth = targetW;
+        bloomHeight = targetH;
+        for (int i = 0; i < 2; ++i) {
+            if (!pingpongFBO[i]) glGenFramebuffers(1, &pingpongFBO[i]);
+            glBindFramebuffer(GL_FRAMEBUFFER, pingpongFBO[i]);
+            allocHDRTexture(pingpongColorbuffers[i], bloomWidth, bloomHeight, GL_LINEAR);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, pingpongColorbuffers[i], 0);
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
 
     BlackHoleRenderer()
-        : blackHoleShader("shaders/vertex.glsl", "shaders/blackhole.glsl") {
+        : blackHoleShader("shaders/vertex.glsl", "shaders/blackhole.glsl"),
+          blurShader("shaders/vertex.glsl", "shaders/blur.glsl"),
+          postShader("shaders/vertex.glsl", "shaders/postprocess.glsl") {
 #ifndef __ANDROID__
         glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
 #endif
         glGenTextures(1, &skyTexture);
         loadSkyCubemap(skyTexture, SKYBOX_DIRS[activeSkyIndex]);
 
-        // Offscreen Framebuffer Object (FBO) for fast low-resolution preview
+        // Low-res HDR FBO
         glGenFramebuffers(1, &fbo);
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-        glGenTextures(1, &lowResTexture);
-        glBindTexture(GL_TEXTURE_2D, lowResTexture);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, lowWidth, lowHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        allocHDRTexture(lowResTexture, lowWidth, lowHeight, GL_LINEAR);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, lowResTexture, 0);
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
-        // Persistent FBO for progressive High-Res rendering
+        // Progressive High-res HDR FBO
         glGenFramebuffers(1, &highResFbo);
         glBindFramebuffer(GL_FRAMEBUFFER, highResFbo);
-        glGenTextures(1, &highResTexture);
-        glBindTexture(GL_TEXTURE_2D, highResTexture);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, highWidth, highHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        allocHDRTexture(highResTexture, highWidth, highHeight, GL_LINEAR);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, highResTexture, 0);
+
+        // Realtime High-res HDR FBO
+        glGenFramebuffers(1, &realtimeFbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, realtimeFbo);
+        allocHDRTexture(realtimeTexture, rtWidth, rtHeight, GL_LINEAR);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, realtimeTexture, 0);
+
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        resizeBloomBuffers(800, 800);
     }
 
     ~BlackHoleRenderer() {
@@ -215,16 +258,20 @@ struct BlackHoleRenderer {
         if (lowResTexture) glDeleteTextures(1, &lowResTexture);
         if (highResFbo) glDeleteFramebuffers(1, &highResFbo);
         if (highResTexture) glDeleteTextures(1, &highResTexture);
+        if (realtimeFbo) glDeleteFramebuffers(1, &realtimeFbo);
+        if (realtimeTexture) glDeleteTextures(1, &realtimeTexture);
+        glDeleteFramebuffers(2, pingpongFBO);
+        glDeleteTextures(2, pingpongColorbuffers);
         if (skyTexture) glDeleteTextures(1, &skyTexture);
         if (blackHoleShader.ID) glDeleteProgram(blackHoleShader.ID);
+        if (blurShader.ID) glDeleteProgram(blurShader.ID);
+        if (postShader.ID) glDeleteProgram(postShader.ID);
     }
 
-    // Returns true when interactive preview automatically transitions back to HIGH-RES
     bool render(int winWidth, int winHeight, double currentTime) {
         if (winWidth <= 0 || winHeight <= 0) return false;
 
         bool restoredHighRes = false;
-        // Automatically restore High Res 0.3s after user stops moving or resizing
         if (!alwaysHighRes && wasHighResBeforeInteraction && (currentTime - lastInteractionTime) > 0.3) {
             isHighRes = true;
             wasHighResBeforeInteraction = false;
@@ -233,7 +280,11 @@ struct BlackHoleRenderer {
 
         if (reloadShaderRequested) {
             if (blackHoleShader.ID) glDeleteProgram(blackHoleShader.ID);
+            if (blurShader.ID) glDeleteProgram(blurShader.ID);
+            if (postShader.ID) glDeleteProgram(postShader.ID);
             blackHoleShader = Shader("shaders/vertex.glsl", "shaders/blackhole.glsl");
+            blurShader = Shader("shaders/vertex.glsl", "shaders/blur.glsl");
+            postShader = Shader("shaders/vertex.glsl", "shaders/postprocess.glsl");
             reloadShaderRequested = false;
         }
 
@@ -255,21 +306,28 @@ struct BlackHoleRenderer {
 
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_CUBE_MAP, skyTexture);
-        glUniform1i(glGetUniformLocation(blackHoleShader.ID, "u_skyCube"), 0);
+        blackHoleShader.setInt("u_skyCube", 0);
 
+        unsigned int activeSceneTexture = 0;
+
+        // 1. Render Black Hole into an offscreen HDR texture
         if (alwaysHighRes) {
-            // Realtime full-resolution pass (no tile splitting, no Low-Res drop)
             isHighRes = true;
-            glBindFramebuffer(GL_FRAMEBUFFER, 0);
-            glViewport(0, 0, winWidth, winHeight);
-            blackHoleShader.setVec2("u_resolution", static_cast<float>(winWidth), static_cast<float>(winHeight));
+            if (winWidth != rtWidth || winHeight != rtHeight) {
+                rtWidth = winWidth;
+                rtHeight = winHeight;
+                allocHDRTexture(realtimeTexture, rtWidth, rtHeight, GL_LINEAR);
+            }
+            glBindFramebuffer(GL_FRAMEBUFFER, realtimeFbo);
+            glViewport(0, 0, rtWidth, rtHeight);
+            blackHoleShader.setVec2("u_resolution", static_cast<float>(rtWidth), static_cast<float>(rtHeight));
             screenQuad.draw();
+            activeSceneTexture = realtimeTexture;
         } else if (isHighRes) {
             if (winWidth != highWidth || winHeight != highHeight) {
                 highWidth = winWidth;
                 highHeight = winHeight;
-                glBindTexture(GL_TEXTURE_2D, highResTexture);
-                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, highWidth, highHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+                allocHDRTexture(highResTexture, highWidth, highHeight, GL_LINEAR);
                 currentTile = 0;
             }
 
@@ -290,35 +348,60 @@ struct BlackHoleRenderer {
                 }
                 currentTile++;
             }
-
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, highResFbo);
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-            glBlitFramebuffer(0, 0, highWidth, highHeight,
-                              0, 0, winWidth, winHeight,
-                              GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            activeSceneTexture = highResTexture;
         } else {
             int targetLowWidth = std::max(1, static_cast<int>(lowHeight * aspect));
             if (targetLowWidth != lowWidth) {
                 lowWidth = targetLowWidth;
-                glBindTexture(GL_TEXTURE_2D, lowResTexture);
-                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, lowWidth, lowHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+                allocHDRTexture(lowResTexture, lowWidth, lowHeight, GL_LINEAR);
             }
 
             glBindFramebuffer(GL_FRAMEBUFFER, fbo);
             glViewport(0, 0, lowWidth, lowHeight);
             blackHoleShader.setVec2("u_resolution", static_cast<float>(lowWidth), static_cast<float>(lowHeight));
             screenQuad.draw();
-
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-            glBlitFramebuffer(0, 0, lowWidth, lowHeight,
-                              0, 0, winWidth, winHeight,
-                              GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            activeSceneTexture = lowResTexture;
         }
+
+        // 2. Multi-pass Gaussian Bloom at quarter resolution (wide atmospheric glow)
+        resizeBloomBuffers(winWidth, winHeight);
+        glViewport(0, 0, bloomWidth, bloomHeight);
+
+        blurShader.use();
+        blurShader.setInt("u_image", 0);
+        glActiveTexture(GL_TEXTURE0);
+
+        bool horizontal = true;
+        int blurPasses = 10; // 3 horizontal + 3 vertical passes for wide halo
+        for (int i = 0; i < blurPasses; ++i) {
+            glBindFramebuffer(GL_FRAMEBUFFER, pingpongFBO[horizontal ? 1 : 0]);
+            blurShader.setBool("u_horizontal", horizontal);
+            blurShader.setBool("u_extractBright", i == 0);
+            glBindTexture(GL_TEXTURE_2D, (i == 0) ? activeSceneTexture : pingpongColorbuffers[horizontal ? 0 : 1]);
+            screenQuad.draw();
+            horizontal = !horizontal;
+        }
+
+        // 3. Final Composite Pass to Screen (HDR + Bloom + ACES + Color Grading)
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, winWidth, winHeight);
+
+        postShader.use();
+        postShader.setInt("u_sceneHDR", 0);
+        postShader.setInt("u_bloomBlur", 1);
+        postShader.setFloat("u_bloomStrength", 0.38f); // Adjust glow intensity here
+
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, activeSceneTexture);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, pingpongColorbuffers[horizontal ? 0 : 1]);
+
+        screenQuad.draw();
 
         return restoredHighRes;
     }
 };
+
 
 #ifdef __ANDROID__
 
@@ -587,13 +670,13 @@ static int32_t handleAndroidInput(struct android_app* app, AInputEvent* event) {
                 float tapDy = y - engine->lastTapY;
                 if (engine->lastTapTime > 0.0 && (eventSec - engine->lastTapTime) < 0.45 &&
                     (tapDx * tapDx + tapDy * tapDy) <= (tapRadius * tapRadius)) {
-                    // Use logical high-res state (in case interactive preview temporarily paused it)
-                    bool nextHighRes = !(isHighRes || wasHighResBeforeInteraction);
-                    isHighRes = nextHighRes;
+                    // Toggle continuous ALWAYS HIGH-RES on double-tap
+                    alwaysHighRes = !alwaysHighRes;
+                    isHighRes = alwaysHighRes;
                     wasHighResBeforeInteraction = false;
                     currentTile = 0;
                     engine->lastTapTime = -1.0;
-                    LOGI("Mode: %s", isHighRes ? "HIGH RES" : "LOW RES");
+                    LOGI("Mode: %s", alwaysHighRes ? "ALWAYS HIGH RES" : "LOW RES");
                 } else {
                     engine->lastTapTime = eventSec;
                     engine->lastTapX = x;
